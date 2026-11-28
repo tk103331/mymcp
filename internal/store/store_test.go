@@ -18,13 +18,14 @@ func TestServerProfilesAndCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	server, err := db.UpsertServer(ctx, &Server{
-		Name:      "github",
-		Transport: "stdio",
-		Command:   "npx",
-		Args:      []string{"-y", "github-mcp"},
-		Env:       map[string]string{"TOKEN": "secret://github/token"},
-		OAuth:     &OAuthConfig{AuthorizationURL: "https://auth", TokenURL: "https://token", ClientID: "id"},
-		Enabled:   true,
+		Name:          "github",
+		Transport:     "stdio",
+		Command:       "npx",
+		Args:          []string{"-y", "github-mcp"},
+		Env:           map[string]string{"TOKEN": "secret://github/token"},
+		OAuth:         &OAuthConfig{AuthorizationURL: "https://auth", TokenURL: "https://token", ClientID: "id"},
+		DisabledTools: []string{"delete_repo"},
+		Enabled:       true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -48,8 +49,11 @@ func TestServerProfilesAndCalls(t *testing.T) {
 	if servers[0].OAuth == nil || servers[0].OAuth.ClientID != "id" {
 		t.Errorf("oauth config lost: %+v", servers[0].OAuth)
 	}
+	if len(servers[0].DisabledTools) != 1 || servers[0].DisabledTools[0] != "delete_repo" {
+		t.Errorf("disabled tools lost: %+v", servers[0].DisabledTools)
+	}
 
-	call := &Call{Profile: "default", Server: "github", Tool: "search", Method: "tools/call", Status: "ok", LatencyMS: 12}
+	call := &Call{Profile: "default", Caller: "cursor", Server: "github", Tool: "search", Method: "tools/call", Status: "ok", LatencyMS: 12}
 	if err := db.RecordCall(ctx, call); err != nil {
 		t.Fatal(err)
 	}
@@ -57,8 +61,15 @@ func TestServerProfilesAndCalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recent) != 1 || recent[0].Tool != "search" {
+	if len(recent) != 1 || recent[0].Tool != "search" || recent[0].Caller != "cursor" || recent[0].Method != "tools/call" {
 		t.Fatalf("recent calls = %+v", recent)
+	}
+	callers, err := db.CallerStats(ctx, time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(callers) != 1 || callers[0].Caller != "cursor" || callers[0].Calls != 1 {
+		t.Fatalf("caller stats = %+v", callers)
 	}
 	stats, err := db.CallStats(ctx, time.Now().Add(-time.Hour))
 	if err != nil {

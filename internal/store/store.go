@@ -30,23 +30,31 @@ type DB struct {
 
 // Server is one MCP server in the registry.
 type Server struct {
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	Transport   string            `json:"transport"` // stdio | http | sse
-	Command     string            `json:"command,omitempty"`
-	Args        []string          `json:"args,omitempty"`
-	URL         string            `json:"url,omitempty"`
-	Env         map[string]string `json:"env,omitempty"`     // values may be secret://name
-	Headers     map[string]string `json:"headers,omitempty"` // values may be secret://name
-	OAuth       *OAuthConfig      `json:"oauth,omitempty"`
-	Executor    string            `json:"executor,omitempty"` // "" (local) or "docker"
-	Image       string            `json:"image,omitempty"`
-	Network     string            `json:"network,omitempty"`
-	Volumes     []string          `json:"volumes,omitempty"`
-	Enabled     bool              `json:"enabled"`
-	IdleSeconds int               `json:"idleSeconds"`
-	CreatedAt   time.Time         `json:"createdAt"`
-	UpdatedAt   time.Time         `json:"updatedAt"`
+	ID        string            `json:"id"`
+	Name      string            `json:"name"`
+	Transport string            `json:"transport"` // stdio | http | sse
+	Command   string            `json:"command,omitempty"`
+	Args      []string          `json:"args,omitempty"`
+	URL       string            `json:"url,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`     // values may be secret://name
+	Headers   map[string]string `json:"headers,omitempty"` // values may be secret://name
+	OAuth     *OAuthConfig      `json:"oauth,omitempty"`
+	Executor  string            `json:"executor,omitempty"` // "" (local) or "docker"
+	Image     string            `json:"image,omitempty"`
+	Network   string            `json:"network,omitempty"`
+	Volumes   []string          `json:"volumes,omitempty"`
+	// DisabledTools are the names of tools the server offers that the
+	// gateway neither lists nor calls.
+	DisabledTools []string `json:"disabledTools,omitempty"`
+	Enabled       bool     `json:"enabled"`
+	// LocalOnly hides a server from callers that are not on this computer,
+	// even when they hold a gateway key.
+	LocalOnly bool `json:"localOnly,omitempty"`
+	// KeepAlive keeps a server running even when it is idle.
+	KeepAlive   bool      `json:"keepAlive,omitempty"`
+	IdleSeconds int       `json:"idleSeconds"`
+	CreatedAt   time.Time `json:"createdAt"`
+	UpdatedAt   time.Time `json:"updatedAt"`
 }
 
 // OAuthConfig is an OAuth 2.1 client for one upstream server. The auth and
@@ -74,6 +82,7 @@ type Call struct {
 	ID            int64     `json:"id"`
 	Time          time.Time `json:"time"`
 	Profile       string    `json:"profile"`
+	Caller        string    `json:"caller,omitempty"` // gateway key name, or "local"
 	Server        string    `json:"server,omitempty"`
 	Tool          string    `json:"tool,omitempty"`
 	Method        string    `json:"method"`
@@ -86,12 +95,21 @@ type Call struct {
 
 // CallStat is an aggregate over calls.
 type CallStat struct {
+	Caller string  `json:"caller,omitempty"`
 	Server string  `json:"server,omitempty"`
 	Tool   string  `json:"tool,omitempty"`
 	Status string  `json:"status"`
 	Calls  int64   `json:"calls"`
 	AvgMS  float64 `json:"avgMs"`
 	MaxMS  int64   `json:"maxMs"`
+}
+
+// CallerStat is how many calls a caller made and how long they took.
+type CallerStat struct {
+	Caller string  `json:"caller"`
+	Calls  int64   `json:"calls"`
+	Errors int64   `json:"errors"`
+	AvgMS  float64 `json:"avgMs"`
 }
 
 // Open opens the database at path, creating its directory.
@@ -139,6 +157,9 @@ func (d *DB) migrate(ctx context.Context) error {
 			image TEXT NOT NULL DEFAULT '',
 			network TEXT NOT NULL DEFAULT '',
 			volumes TEXT NOT NULL DEFAULT '[]',
+			disabled_tools TEXT NOT NULL DEFAULT '[]',
+			local_only INTEGER NOT NULL DEFAULT 0,
+			keep_alive INTEGER NOT NULL DEFAULT 0,
 			enabled INTEGER NOT NULL DEFAULT 1,
 			idle_seconds INTEGER NOT NULL DEFAULT 600,
 			created_at INTEGER NOT NULL,
@@ -160,6 +181,7 @@ func (d *DB) migrate(ctx context.Context) error {
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			ts INTEGER NOT NULL,
 			profile TEXT NOT NULL,
+			caller TEXT NOT NULL DEFAULT '',
 			server TEXT NOT NULL DEFAULT '',
 			tool TEXT NOT NULL DEFAULT '',
 			method TEXT NOT NULL,
@@ -198,6 +220,17 @@ func (d *DB) migrate(ctx context.Context) error {
 		{"image", "TEXT NOT NULL DEFAULT ''"},
 		{"network", "TEXT NOT NULL DEFAULT ''"},
 		{"volumes", "TEXT NOT NULL DEFAULT '[]'"},
+		{"disabled_tools", "TEXT NOT NULL DEFAULT '[]'"},
+		{"local_only", "INTEGER NOT NULL DEFAULT 0"},
+		{"keep_alive", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	callerColumns := []struct{ name, definition string }{
+		{"caller", "TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, column := range callerColumns {
+		if _, err := d.sql.ExecContext(ctx, `ALTER TABLE calls ADD COLUMN `+column.name+` `+column.definition); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate %s: %w", column.name, err)
+		}
 	}
 	for _, column := range columns {
 		if _, err := d.sql.ExecContext(ctx, `ALTER TABLE servers ADD COLUMN `+column.name+` `+column.definition); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
@@ -268,20 +301,24 @@ func (d *DB) UpsertServer(ctx context.Context, server *Server) (*Server, error) 
 	headers, _ := json.Marshal(server.Headers)
 	oauth, _ := json.Marshal(server.OAuth)
 	volumes, _ := json.Marshal(server.Volumes)
+	disabled, _ := json.Marshal(server.DisabledTools)
 	_, err := d.sql.ExecContext(ctx, `
 		INSERT INTO servers (id, name, transport, command, args, url, env, headers, oauth,
-			executor, image, network, volumes, enabled, idle_seconds, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			executor, image, network, volumes, disabled_tools, local_only, keep_alive, enabled, idle_seconds, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			transport = excluded.transport, command = excluded.command, args = excluded.args,
 			url = excluded.url, env = excluded.env, headers = excluded.headers,
 			oauth = excluded.oauth, executor = excluded.executor, image = excluded.image,
 			network = excluded.network, volumes = excluded.volumes,
+			disabled_tools = excluded.disabled_tools,
+			local_only = excluded.local_only,
+			keep_alive = excluded.keep_alive,
 			enabled = excluded.enabled, idle_seconds = excluded.idle_seconds,
 			updated_at = excluded.updated_at`,
 		server.ID, server.Name, server.Transport, server.Command, string(args), server.URL,
 		string(env), string(headers), string(oauth), server.Executor, server.Image, server.Network,
-		string(volumes), boolInt(server.Enabled), server.IdleSeconds,
+		string(volumes), string(disabled), boolInt(server.LocalOnly), boolInt(server.KeepAlive), boolInt(server.Enabled), server.IdleSeconds,
 		now.Unix(), now.Unix())
 	if err != nil {
 		return nil, err
@@ -291,13 +328,13 @@ func (d *DB) UpsertServer(ctx context.Context, server *Server) (*Server, error) 
 
 // GetServer looks a server up by name.
 func (d *DB) GetServer(ctx context.Context, name string) (*Server, error) {
-	row := d.sql.QueryRowContext(ctx, `SELECT id, name, transport, command, args, url, env, headers, oauth, executor, image, network, volumes, enabled, idle_seconds, created_at, updated_at FROM servers WHERE name = ?`, name)
+	row := d.sql.QueryRowContext(ctx, `SELECT id, name, transport, command, args, url, env, headers, oauth, executor, image, network, volumes, disabled_tools, local_only, keep_alive, enabled, idle_seconds, created_at, updated_at FROM servers WHERE name = ?`, name)
 	return scanServer(row)
 }
 
 // ListServers lists every server, by name.
 func (d *DB) ListServers(ctx context.Context) ([]*Server, error) {
-	rows, err := d.sql.QueryContext(ctx, `SELECT id, name, transport, command, args, url, env, headers, oauth, executor, image, network, volumes, enabled, idle_seconds, created_at, updated_at FROM servers ORDER BY name`)
+	rows, err := d.sql.QueryContext(ctx, `SELECT id, name, transport, command, args, url, env, headers, oauth, executor, image, network, volumes, disabled_tools, local_only, keep_alive, enabled, idle_seconds, created_at, updated_at FROM servers ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -325,14 +362,14 @@ type scanner interface {
 
 func scanServer(row scanner) (*Server, error) {
 	var (
-		server                                Server
-		args, env, headers, oauthRaw, volumes string
-		enabled                               int
-		created, updated                      int64
+		server                                          Server
+		args, env, headers, oauthRaw, volumes, disabled string
+		localOnly, keepAlive, enabled                   int
+		created, updated                                int64
 	)
 	if err := row.Scan(&server.ID, &server.Name, &server.Transport, &server.Command, &args,
 		&server.URL, &env, &headers, &oauthRaw, &server.Executor, &server.Image, &server.Network,
-		&volumes, &enabled, &server.IdleSeconds, &created, &updated); err != nil {
+		&volumes, &disabled, &localOnly, &keepAlive, &enabled, &server.IdleSeconds, &created, &updated); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(args), &server.Args)
@@ -340,10 +377,13 @@ func scanServer(row scanner) (*Server, error) {
 	_ = json.Unmarshal([]byte(headers), &server.Headers)
 	_ = json.Unmarshal([]byte(oauthRaw), &server.OAuth)
 	_ = json.Unmarshal([]byte(volumes), &server.Volumes)
+	_ = json.Unmarshal([]byte(disabled), &server.DisabledTools)
 	if emptyOAuth(server.OAuth) {
 		server.OAuth = nil
 	}
 	server.Enabled = enabled != 0
+	server.LocalOnly = localOnly != 0
+	server.KeepAlive = keepAlive != 0
 	server.CreatedAt = time.Unix(created, 0)
 	server.UpdatedAt = time.Unix(updated, 0)
 	return &server, nil
@@ -440,7 +480,7 @@ func (d *DB) DetachServer(ctx context.Context, profile, server string) error {
 func (d *DB) ServersForProfile(ctx context.Context, profile string) ([]*Server, error) {
 	rows, err := d.sql.QueryContext(ctx, `
 		SELECT s.id, s.name, s.transport, s.command, s.args, s.url, s.env, s.headers, s.oauth,
-		       s.executor, s.image, s.network, s.volumes,
+		       s.executor, s.image, s.network, s.volumes, s.disabled_tools, s.local_only, s.keep_alive,
 		       s.enabled, s.idle_seconds, s.created_at, s.updated_at
 		FROM servers s
 		JOIN profile_servers ps ON ps.server_id = s.id
@@ -468,9 +508,9 @@ func (d *DB) RecordCall(ctx context.Context, call *Call) error {
 		call.Time = d.now()
 	}
 	_, err := d.sql.ExecContext(ctx, `
-		INSERT INTO calls (ts, profile, server, tool, method, status, error, latency_ms, request_bytes, response_bytes)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		call.Time.Unix(), call.Profile, call.Server, call.Tool, call.Method, call.Status,
+		INSERT INTO calls (ts, profile, caller, server, tool, method, status, error, latency_ms, request_bytes, response_bytes)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		call.Time.Unix(), call.Profile, call.Caller, call.Server, call.Tool, call.Method, call.Status,
 		call.Error, call.LatencyMS, call.RequestBytes, call.ResponseBytes)
 	return err
 }
@@ -486,7 +526,7 @@ func (d *DB) RecentCallsSince(ctx context.Context, since time.Time, limit int) (
 		limit = 50
 	}
 	rows, err := d.sql.QueryContext(ctx, `
-		SELECT id, ts, profile, server, tool, method, status, error, latency_ms, request_bytes, response_bytes
+		SELECT id, ts, profile, caller, server, tool, method, status, error, latency_ms, request_bytes, response_bytes
 		FROM calls WHERE ts >= ? ORDER BY id DESC LIMIT ?`, since.Unix(), limit)
 	if err != nil {
 		return nil, err
@@ -496,7 +536,7 @@ func (d *DB) RecentCallsSince(ctx context.Context, since time.Time, limit int) (
 	for rows.Next() {
 		var c Call
 		var ts int64
-		if err := rows.Scan(&c.ID, &ts, &c.Profile, &c.Server, &c.Tool, &c.Method, &c.Status,
+		if err := rows.Scan(&c.ID, &ts, &c.Profile, &c.Caller, &c.Server, &c.Tool, &c.Method, &c.Status,
 			&c.Error, &c.LatencyMS, &c.RequestBytes, &c.ResponseBytes); err != nil {
 			return nil, err
 		}
@@ -545,15 +585,16 @@ func boolInt(v bool) int {
 
 // UsageSummary is an aggregate for the usage dashboard.
 type UsageSummary struct {
-	Since    time.Time   `json:"since"`
-	Calls    int64       `json:"calls"`
-	Errors   int64       `json:"errors"`
-	Timeouts int64       `json:"timeouts"`
-	AvgMS    float64     `json:"avgMs"`
-	P95MS    float64     `json:"p95Ms"`
-	Servers  int64       `json:"servers"`
-	Tools    int64       `json:"tools"`
-	Top      []*CallStat `json:"top,omitempty"`
+	Since    time.Time     `json:"since"`
+	Calls    int64         `json:"calls"`
+	Errors   int64         `json:"errors"`
+	Timeouts int64         `json:"timeouts"`
+	AvgMS    float64       `json:"avgMs"`
+	P95MS    float64       `json:"p95Ms"`
+	Servers  int64         `json:"servers"`
+	Tools    int64         `json:"tools"`
+	Top      []*CallStat   `json:"top,omitempty"`
+	Callers  []*CallerStat `json:"callers,omitempty"`
 }
 
 // UsagePoint is one bucket of the usage series.
@@ -596,7 +637,31 @@ func (d *DB) UsageSummary(ctx context.Context, since time.Time) (*UsageSummary, 
 		top = top[:10]
 	}
 	s.Top = top
-	return s, nil
+	s.Callers, err = d.CallerStats(ctx, since)
+	return s, err
+}
+
+// CallerStats aggregates calls by the key or local caller that made them.
+func (d *DB) CallerStats(ctx context.Context, since time.Time) ([]*CallerStat, error) {
+	rows, err := d.sql.QueryContext(ctx, `
+		SELECT caller, count(*),
+		       coalesce(sum(CASE WHEN status != 'ok' THEN 1 ELSE 0 END), 0),
+		       coalesce(avg(latency_ms), 0)
+		FROM calls WHERE ts >= ? AND caller != ''
+		GROUP BY caller ORDER BY count(*) DESC`, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var stats []*CallerStat
+	for rows.Next() {
+		stat := &CallerStat{}
+		if err := rows.Scan(&stat.Caller, &stat.Calls, &stat.Errors, &stat.AvgMS); err != nil {
+			return nil, err
+		}
+		stats = append(stats, stat)
+	}
+	return stats, rows.Err()
 }
 
 // UsageSeries buckets calls by hour since a time.
@@ -750,7 +815,7 @@ func (d *DB) SetServerOAuth(ctx context.Context, name string, cfg *OAuthConfig) 
 func (d *DB) AllServersForProfile(ctx context.Context, profile string) ([]*Server, error) {
 	rows, err := d.sql.QueryContext(ctx, `
 		SELECT s.id, s.name, s.transport, s.command, s.args, s.url, s.env, s.headers, s.oauth,
-		       s.executor, s.image, s.network, s.volumes,
+		       s.executor, s.image, s.network, s.volumes, s.disabled_tools, s.local_only, s.keep_alive,
 		       s.enabled, s.idle_seconds, s.created_at, s.updated_at
 		FROM servers s
 		JOIN profile_servers ps ON ps.server_id = s.id
