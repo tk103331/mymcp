@@ -364,8 +364,15 @@ Go 代码。
   `local`；用量汇总按调用方聚合，CLI、Dashboard 和桌面用量页都能看到。
 - **空闲策略**：每服务器 `idleSeconds` 控制空闲多久回收；`keepAlive` 可让服务器永不因空闲停止（CLI `--keep-alive`，桌面端开关）。
 - **仅限本机**：服务器可标记 `localOnly`（CLI `--local-only`，桌面端 Basics 页开关），
-  远程调用方即使有 Key 也看不到其工具、不能调用，调用会被记为 `denied`；
-  `initialize` 的说明会告诉远程调用方有多少服务器被隐藏。
+  远程调用方即使有 Key 也看不到其工具、prompts、resources，不能调用，调用会被记为
+  `denied`；`initialize` 的说明会告诉远程调用方有多少服务器被隐藏。
+- **Prompts 与 resources 聚合**：网关不只透传工具。上游的 prompts 以
+  `server__name` 改名后出现在 `prompts/list`，`prompts/get` 转发参数并回传消息；
+  resources 与资源模板挂到 `mymcp://<server>/<原始 URI>` 命名空间，
+  `resources/read` 拆出服务器与原始 URI 后转发，返回内容改写回网关 URI，模板
+  匹配仍由网关完成。三者都遵守 `localOnly`，上游的
+  `notifications/prompts|resources/list_changed` 也触发立即重新发现（失败仅
+  记日志，不影响工具聚合）。
 
 ### 5.3 密钥管理
 

@@ -208,7 +208,8 @@ func serve(args []string) error {
 	log.Printf("health: %s://%s/healthz", scheme, *addr)
 	log.Printf("usage: %s://%s/dashboard", scheme, *addr)
 	for name, status := range manager.Statuses() {
-		log.Printf("profile %s: %d servers, %d tools, streamable %s", name, status.Servers, status.Tools, status.Endpoints.Streamable)
+		log.Printf("profile %s: %d servers, %d tools, %d prompts, %d resources, streamable %s",
+			name, status.Servers, status.Tools, status.Prompts, status.Resources, status.Endpoints.Streamable)
 		for serverName, why := range status.Errors {
 			log.Printf("profile %s: %s failed: %s", name, serverName, why)
 		}

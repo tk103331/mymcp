@@ -20,6 +20,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/tk103331/mymcp/internal/secrets"
 	"github.com/tk103331/mymcp/internal/store"
+	"github.com/yosida95/uritemplate/v3"
 )
 
 // Version is reported to MCP clients as the gateway's version. Release
@@ -79,6 +80,9 @@ type Gateway struct {
 	attempts    map[string]time.Time
 	discoveries map[string]time.Time
 	routes      map[string]route
+	prompts     map[string]promptRoute
+	resources   map[string]resourceRoute
+	templates   map[string]templateRoute
 	views       []serverView
 	errors      map[string]string
 	state       string
@@ -102,6 +106,49 @@ type route struct {
 	name      string
 	server    string
 	localOnly bool
+}
+
+// promptRoute is one of a server's prompts behind its gateway name.
+type promptRoute struct {
+	prompt    mcp.Prompt
+	server    string
+	localOnly bool
+}
+
+// resourceRoute is one of a server's resources behind its gateway URI.
+type resourceRoute struct {
+	resource  mcp.Resource
+	server    string
+	localOnly bool
+}
+
+// templateRoute is one of a server's resource templates behind its
+// gateway URI template.
+type templateRoute struct {
+	template  mcp.ResourceTemplate
+	server    string
+	localOnly bool
+}
+
+// gatewayResourceURI is the URI a server's resource is given on the
+// gateway: mymcp://<server>/<original URI>. The server sits in the URI's
+// host slot, so the original URI is everything after its first slash.
+func gatewayResourceURI(server, uri string) string {
+	return "mymcp://" + server + "/" + uri
+}
+
+// splitResourceURI finds the server and the original URI behind a gateway
+// resource URI.
+func splitResourceURI(gwURI string) (server, uri string, ok bool) {
+	rest, found := strings.CutPrefix(gwURI, "mymcp://")
+	if !found {
+		return "", "", false
+	}
+	server, uri, found = strings.Cut(rest, "/")
+	if !found || server == "" || uri == "" {
+		return "", "", false
+	}
+	return server, uri, true
 }
 
 // ToolInfo describes one aggregated tool for inspection and debugging.
@@ -128,6 +175,14 @@ type ServerDetail struct {
 	Resources          []mcp.Resource         `json:"resources,omitempty"`
 	ResourceTemplates  []mcp.ResourceTemplate `json:"resourceTemplates,omitempty"`
 	Errors             map[string]string      `json:"errors,omitempty"`
+}
+
+// HasServer says whether the profile runs the named server.
+func (g *Gateway) HasServer(name string) bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	_, ok := g.upstreams[name]
+	return ok
 }
 
 // ServerDetail starts the upstream when needed and returns its tools,
@@ -233,6 +288,9 @@ func New(opts Options) (*Gateway, error) {
 		attempts:    map[string]time.Time{},
 		discoveries: map[string]time.Time{},
 		routes:      map[string]route{},
+		prompts:     map[string]promptRoute{},
+		resources:   map[string]resourceRoute{},
+		templates:   map[string]templateRoute{},
 		errors:      map[string]string{},
 		sessions:    map[string]server.ClientSession{},
 		levels:      map[string]mcp.LoggingLevel{},
@@ -244,6 +302,10 @@ func New(opts Options) (*Gateway, error) {
 	}
 	g.mcp = server.NewMCPServer("mymcp", Version,
 		server.WithToolCapabilities(true),
+		// The gateway also stands in for its servers' prompts and
+		// resources, even when the profile has none of them yet.
+		server.WithPromptCapabilities(true),
+		server.WithResourceCapabilities(false, true),
 		server.WithLogging(),
 		server.WithHooks(g.hooks()),
 	)
@@ -294,6 +356,60 @@ func (g *Gateway) hooks() *server.Hooks {
 			tools = append(tools, tool)
 		}
 		result.Tools = tools
+	})
+	// A caller on another computer is not given the prompts and resources
+	// of servers that act as this computer's user either.
+	hooks.AddAfterListPrompts(func(ctx context.Context, id any, message *mcp.ListPromptsRequest, result *mcp.ListPromptsResult) {
+		if !RemoteFromContext(ctx) {
+			return
+		}
+		g.mu.RLock()
+		prompts := g.prompts
+		g.mu.RUnlock()
+		visible := result.Prompts[:0]
+		for _, prompt := range result.Prompts {
+			if r, ok := prompts[prompt.Name]; ok && r.localOnly {
+				continue
+			}
+			visible = append(visible, prompt)
+		}
+		result.Prompts = visible
+	})
+	hooks.AddAfterListResources(func(ctx context.Context, id any, message *mcp.ListResourcesRequest, result *mcp.ListResourcesResult) {
+		if !RemoteFromContext(ctx) {
+			return
+		}
+		g.mu.RLock()
+		resources := g.resources
+		g.mu.RUnlock()
+		visible := result.Resources[:0]
+		for _, resource := range result.Resources {
+			if r, ok := resources[resource.URI]; ok && r.localOnly {
+				continue
+			}
+			visible = append(visible, resource)
+		}
+		result.Resources = visible
+	})
+	hooks.AddAfterListResourceTemplates(func(ctx context.Context, id any, message *mcp.ListResourceTemplatesRequest, result *mcp.ListResourceTemplatesResult) {
+		if !RemoteFromContext(ctx) {
+			return
+		}
+		g.mu.RLock()
+		templates := g.templates
+		g.mu.RUnlock()
+		visible := result.ResourceTemplates[:0]
+		for _, template := range result.ResourceTemplates {
+			raw := ""
+			if template.URITemplate != nil {
+				raw = template.URITemplate.Raw()
+			}
+			if r, ok := templates[raw]; ok && r.localOnly {
+				continue
+			}
+			visible = append(visible, template)
+		}
+		result.ResourceTemplates = visible
 	})
 	// The clients that listen for what the gateway says.
 	hooks.AddOnRegisterSession(func(ctx context.Context, session server.ClientSession) {
@@ -353,31 +469,35 @@ func alwaysLoaded(tool mcp.Tool) bool {
 		tool.Meta.AdditionalFields["antigravity/alwaysLoad"] == true
 }
 
-// notifyToolsChanged tells the clients that listen that the tools of the
-// profile changed.
-func (g *Gateway) notifyToolsChanged() {
-	notification := mcp.JSONRPCNotification{
-		JSONRPC: mcp.JSONRPC_VERSION,
-		Notification: mcp.Notification{
-			Method: "notifications/tools/list_changed",
-		},
-	}
+// notifyListsChanged tells the clients that listen that what the profile
+// serves changed. mcp-go already told the sessions it knows are
+// initialized; a Streamable HTTP listening session is not one of them, so
+// it is told here.
+func (g *Gateway) notifyListsChanged() {
 	g.mu.RLock()
 	sessions := make([]server.ClientSession, 0, len(g.sessions))
 	for _, session := range g.sessions {
-		// mcp-go already told the sessions it knows are initialized.
-		// A Streamable HTTP listening session is not, so tell it here.
 		if session.Initialized() {
 			continue
 		}
 		sessions = append(sessions, session)
 	}
 	g.mu.RUnlock()
-	for _, session := range sessions {
-		select {
-		case session.NotificationChannel() <- notification:
-		default:
-			// The client is not keeping up: it will list the tools again.
+	for _, method := range []string{
+		"notifications/tools/list_changed",
+		"notifications/prompts/list_changed",
+		"notifications/resources/list_changed",
+	} {
+		notification := mcp.JSONRPCNotification{
+			JSONRPC:      mcp.JSONRPC_VERSION,
+			Notification: mcp.Notification{Method: method},
+		}
+		for _, session := range sessions {
+			select {
+			case session.NotificationChannel() <- notification:
+			default:
+				// The client is not keeping up: it will list again.
+			}
 		}
 	}
 }
@@ -542,8 +662,8 @@ func (g *Gateway) sync(ctx context.Context) {
 	g.rebuild()
 }
 
-// rebuild makes the tool table and the description from the servers the
-// profile has now.
+// rebuild makes the tool, prompt and resource tables and the description
+// from the servers the profile has now.
 func (g *Gateway) rebuild() {
 	g.mu.Lock()
 	names := make([]string, 0, len(g.upstreams))
@@ -552,33 +672,53 @@ func (g *Gateway) rebuild() {
 	}
 	sort.Strings(names)
 	routes := make(map[string]route, len(g.upstreams))
+	promptRoutes := make(map[string]promptRoute, len(g.upstreams))
+	resourceRoutes := make(map[string]resourceRoute, len(g.upstreams))
+	templateRoutes := make(map[string]templateRoute, len(g.upstreams))
 	views := make([]serverView, 0, len(names))
 	used := map[string]bool{}
+	usedPrompts := map[string]bool{}
 	for _, name := range names {
 		up := g.upstreams[name]
 		disabled := map[string]bool{}
-		if cfg := g.servers[name]; cfg != nil {
+		cfg := g.servers[name]
+		if cfg != nil {
 			for _, toolName := range cfg.DisabledTools {
 				disabled[toolName] = true
 			}
 		}
+		localOnly := cfg != nil && cfg.LocalOnly
 		view := serverView{name: name, about: up.about()}
 		for _, tool := range up.toolList() {
 			if disabled[tool.Name] {
 				continue
 			}
 			routeName := uniqueToolName(used, name, tool.Name)
-			cfg := g.servers[name]
 			routes[routeName] = route{upstream: up, tool: tool.Name, name: routeName,
-				server: name, localOnly: cfg != nil && cfg.LocalOnly}
+				server: name, localOnly: localOnly}
 			view.tools = append(view.tools, toolView{
 				name: routeName, server: name, tool: tool.Name,
 				description: tool.Description, schema: tool.InputSchema,
 			})
 		}
+		for _, prompt := range up.promptList() {
+			routeName := uniqueToolName(usedPrompts, name, prompt.Name)
+			promptRoutes[routeName] = promptRoute{prompt: prompt, server: name, localOnly: localOnly}
+		}
+		for _, resource := range up.resourceList() {
+			gwURI := gatewayResourceURI(name, resource.URI)
+			resourceRoutes[gwURI] = resourceRoute{resource: resource, server: name, localOnly: localOnly}
+		}
+		for _, template := range up.templateList() {
+			gwRaw := gatewayResourceURI(name, template.URITemplate.Raw())
+			templateRoutes[gwRaw] = templateRoute{template: template, server: name, localOnly: localOnly}
+		}
 		views = append(views, view)
 	}
 	g.routes = routes
+	g.prompts = promptRoutes
+	g.resources = resourceRoutes
+	g.templates = templateRoutes
 	g.views = views
 	g.search = g.toolSearch && len(routes) > g.threshold
 	g.state = g.stateFingerprintLocked()
@@ -609,15 +749,31 @@ func (g *Gateway) stateFingerprintLocked() string {
 			raw, _ := json.Marshal(tool)
 			hash.Write(raw)
 		}
+		for _, prompt := range up.promptList() {
+			raw, _ := json.Marshal(prompt)
+			hash.Write(raw)
+		}
+		for _, resource := range up.resourceList() {
+			raw, _ := json.Marshal(resource)
+			hash.Write(raw)
+		}
+		for _, template := range up.templateList() {
+			raw, _ := json.Marshal(template)
+			hash.Write(raw)
+		}
 	}
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
-// applyTools gives the MCP server the tools the profile has now. The clients
-// are told the list changed.
+// applyTools gives the MCP server the surface the profile has now: tools,
+// prompts and resources, each under the gateway's own names. The clients
+// are told the lists changed.
 func (g *Gateway) applyTools() {
 	g.mu.RLock()
 	routes := g.routes
+	prompts := g.prompts
+	resources := g.resources
+	templates := g.templates
 	views := g.views
 	search := g.search
 	g.mu.RUnlock()
@@ -644,7 +800,64 @@ func (g *Gateway) applyTools() {
 		)
 	}
 	g.mcp.SetTools(tools...)
-	g.notifyToolsChanged()
+
+	promptNames := make([]string, 0, len(prompts))
+	for name := range prompts {
+		promptNames = append(promptNames, name)
+	}
+	sort.Strings(promptNames)
+	serverPrompts := make([]server.ServerPrompt, 0, len(promptNames))
+	for _, name := range promptNames {
+		r := prompts[name]
+		prompt := r.prompt
+		prompt.Name = name
+		serverPrompts = append(serverPrompts,
+			server.ServerPrompt{Prompt: prompt, Handler: g.promptHandler(r)})
+	}
+	g.mcp.SetPrompts(serverPrompts...)
+
+	resourceURIs := make([]string, 0, len(resources))
+	for uri := range resources {
+		resourceURIs = append(resourceURIs, uri)
+	}
+	sort.Strings(resourceURIs)
+	serverResources := make([]server.ServerResource, 0, len(resourceURIs))
+	for _, gwURI := range resourceURIs {
+		r := resources[gwURI]
+		resource := r.resource
+		resource.URI = gwURI
+		serverResources = append(serverResources,
+			server.ServerResource{Resource: resource, Handler: g.resourceReadHandler})
+	}
+	g.mcp.SetResources(serverResources...)
+
+	templateRaws := make([]string, 0, len(templates))
+	for raw := range templates {
+		templateRaws = append(templateRaws, raw)
+	}
+	sort.Strings(templateRaws)
+	serverTemplates := make([]server.ServerResourceTemplate, 0, len(templateRaws))
+	for _, gwRaw := range templateRaws {
+		r := templates[gwRaw]
+		// The template has to parse again under the gateway's prefix.
+		// One that cannot is dropped, not fatal to the gateway.
+		parsed, err := uritemplate.New(gwRaw)
+		if err != nil {
+			log.Printf("server %s resource template %s: %v", r.server, r.template.Name, err)
+			continue
+		}
+		wrapped := mcp.ResourceTemplate{
+			URITemplate: &mcp.URITemplate{Template: parsed},
+			Name:        r.template.Name,
+			Description: r.template.Description,
+			MIMEType:    r.template.MIMEType,
+			Annotations: r.template.Annotations,
+		}
+		serverTemplates = append(serverTemplates,
+			server.ServerResourceTemplate{Template: wrapped, Handler: g.resourceReadHandler})
+	}
+	g.mcp.SetResourceTemplates(serverTemplates...)
+	g.notifyListsChanged()
 }
 
 // instructions is what the gateway tells a client that asks what is behind
@@ -984,6 +1197,70 @@ func (g *Gateway) routeHandler(r route) server.ToolHandlerFunc {
 	}
 }
 
+// promptHandler runs a prompt of one server under the gateway's name.
+func (g *Gateway) promptHandler(r promptRoute) server.PromptHandlerFunc {
+	return func(ctx context.Context, request mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		if RemoteFromContext(ctx) && r.localOnly {
+			return nil, fmt.Errorf("server %s is only available on this computer", r.server)
+		}
+		g.mu.RLock()
+		up := g.upstreams[r.server]
+		g.mu.RUnlock()
+		if up == nil {
+			return nil, fmt.Errorf("server %s is not running", r.server)
+		}
+		callCtx, cancel := context.WithTimeout(ctx, g.callTimeout)
+		defer cancel()
+		result, err := up.getPrompt(callCtx, r.prompt.Name, request.Params.Arguments)
+		if err != nil {
+			return nil, fmt.Errorf("the MCP server %s couldn't provide prompt %s: %w",
+				r.server, r.prompt.Name, err)
+		}
+		return result, nil
+	}
+}
+
+// resourceReadHandler reads the upstream resource behind a gateway URI,
+// whether it was listed or filled from a template.
+func (g *Gateway) resourceReadHandler(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+	server, uri, ok := splitResourceURI(request.Params.URI)
+	if !ok {
+		return nil, fmt.Errorf("unknown resource %q", request.Params.URI)
+	}
+	g.mu.RLock()
+	up := g.upstreams[server]
+	cfg := g.servers[server]
+	g.mu.RUnlock()
+	if up == nil {
+		return nil, fmt.Errorf("unknown resource %q", request.Params.URI)
+	}
+	if RemoteFromContext(ctx) && cfg != nil && cfg.LocalOnly {
+		return nil, fmt.Errorf("server %s is only available on this computer", server)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, g.callTimeout)
+	defer cancel()
+	contents, err := up.readResource(callCtx, uri)
+	if err != nil {
+		return nil, fmt.Errorf("the MCP server %s couldn't read %s: %w", server, uri, err)
+	}
+	// Present the contents under the gateway URI, so the client can ask
+	// for them again.
+	rewritten := make([]mcp.ResourceContents, 0, len(contents))
+	for _, content := range contents {
+		switch typed := content.(type) {
+		case mcp.TextResourceContents:
+			typed.URI = request.Params.URI
+			rewritten = append(rewritten, typed)
+		case mcp.BlobResourceContents:
+			typed.URI = request.Params.URI
+			rewritten = append(rewritten, typed)
+		default:
+			rewritten = append(rewritten, content)
+		}
+	}
+	return rewritten, nil
+}
+
 // invoke runs a tool on its server and records the call.
 func (g *Gateway) invoke(ctx context.Context, r route, args any, meta *mcp.Meta) (*mcp.CallToolResult, error) {
 	started := time.Now()
@@ -1124,6 +1401,8 @@ type Status struct {
 	Servers    int               `json:"servers"`
 	Running    int               `json:"running"`
 	Tools      int               `json:"tools"`
+	Prompts    int               `json:"prompts"`
+	Resources  int               `json:"resources"`
 	ToolSearch bool              `json:"toolSearch"`
 	Errors     map[string]string `json:"errors,omitempty"`
 	Endpoints  Endpoints         `json:"endpoints"`
@@ -1143,6 +1422,8 @@ func (g *Gateway) Status() Status {
 		upstreams[name] = up
 	}
 	tools := len(g.routes)
+	prompts := len(g.prompts)
+	resources := len(g.resources) + len(g.templates)
 	search := g.search
 	g.mu.RUnlock()
 	running := 0
@@ -1167,6 +1448,8 @@ func (g *Gateway) Status() Status {
 		Servers:    len(names),
 		Running:    running,
 		Tools:      tools,
+		Prompts:    prompts,
+		Resources:  resources,
 		ToolSearch: search,
 		Errors:     g.Errors(),
 		Endpoints: Endpoints{

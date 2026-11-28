@@ -107,6 +107,26 @@ func (m *Manager) ServerDetail(ctx context.Context, profile, server string) (*Se
 	return g.ServerDetail(ctx, server)
 }
 
+// ServerTools returns the tool names one server offers, from any profile
+// that runs it. It connects the upstream when it is not running yet.
+func (m *Manager) ServerTools(ctx context.Context, server string) ([]string, error) {
+	for _, g := range m.gateways {
+		if !g.HasServer(server) {
+			continue
+		}
+		detail, err := g.ServerDetail(ctx, server)
+		if err != nil {
+			return nil, err
+		}
+		names := make([]string, 0, len(detail.Tools))
+		for _, tool := range detail.Tools {
+			names = append(names, tool.Name)
+		}
+		return names, nil
+	}
+	return nil, fmt.Errorf("server %q is not attached to a profile", server)
+}
+
 // CallTool invokes a tool in one profile and records the call.
 func (m *Manager) CallTool(ctx context.Context, profile, name string, args map[string]any) (*mcp.CallToolResult, error) {
 	g, ok := m.gateways[profile]

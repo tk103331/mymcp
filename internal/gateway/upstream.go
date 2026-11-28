@@ -41,6 +41,9 @@ type upstream struct {
 	capabilities mcp.ServerCapabilities
 	instructions string
 	tools        []mcp.Tool
+	prompts      []mcp.Prompt
+	resources    []mcp.Resource
+	templates    []mcp.ResourceTemplate
 	lastUsed     time.Time
 	inFlight     int
 	fingerprint  string
@@ -144,6 +147,9 @@ func (p *Pool) acquire(cfg *store.Server) (*upstream, error) {
 		up.cfg = cfg
 		up.fingerprint = fingerprint
 		up.tools = nil
+		up.prompts = nil
+		up.resources = nil
+		up.templates = nil
 		mcpClient := up.client
 		up.client = nil
 		up.mu.Unlock()
@@ -307,7 +313,10 @@ func (u *upstream) connectLocked() error {
 
 // handleNotification gives a notification to the call it belongs to.
 func (u *upstream) handleNotification(notification mcp.JSONRPCNotification) {
-	if notification.Method == "notifications/tools/list_changed" {
+	switch notification.Method {
+	case "notifications/tools/list_changed",
+		"notifications/prompts/list_changed",
+		"notifications/resources/list_changed":
 		go u.refreshTools()
 		return
 	}
@@ -340,14 +349,17 @@ func (u *upstream) refreshTools() {
 	u.lastRefresh = time.Now()
 	u.refreshMu.Unlock()
 	if err := u.discover(); err != nil {
-		log.Printf("server %s tools changed: %v", u.cfg.Name, err)
+		log.Printf("server %s serving list changed: %v", u.cfg.Name, err)
 	}
 }
 
-// discover lists the server's tools.
+// discover lists the server's tools, and its prompts and resources when it
+// says it has them. Prompts and resources failing to list are not fatal:
+// the tools it serves are unaffected.
 func (u *upstream) discover() error {
 	u.mu.Lock()
 	mcpClient := u.client
+	capabilities := u.capabilities
 	u.mu.Unlock()
 	if mcpClient == nil {
 		return fmt.Errorf("%s: not connected", u.cfg.Name)
@@ -358,8 +370,33 @@ func (u *upstream) discover() error {
 	if err != nil {
 		return err
 	}
+	var prompts []mcp.Prompt
+	if capabilities.Prompts != nil {
+		if result, err := mcpClient.ListPrompts(ctx, mcp.ListPromptsRequest{}); err != nil {
+			log.Printf("server %s prompts: %v", u.cfg.Name, err)
+		} else {
+			prompts = result.Prompts
+		}
+	}
+	var resources []mcp.Resource
+	var templates []mcp.ResourceTemplate
+	if capabilities.Resources != nil {
+		if result, err := mcpClient.ListResources(ctx, mcp.ListResourcesRequest{}); err != nil {
+			log.Printf("server %s resources: %v", u.cfg.Name, err)
+		} else {
+			resources = result.Resources
+		}
+		if result, err := mcpClient.ListResourceTemplates(ctx, mcp.ListResourceTemplatesRequest{}); err != nil {
+			log.Printf("server %s resource templates: %v", u.cfg.Name, err)
+		} else {
+			templates = result.ResourceTemplates
+		}
+	}
 	u.mu.Lock()
 	u.tools = list.Tools
+	u.prompts = prompts
+	u.resources = resources
+	u.templates = templates
 	u.mu.Unlock()
 	return nil
 }
@@ -388,6 +425,58 @@ func (u *upstream) toolNamed(name string) (mcp.Tool, bool) {
 		}
 	}
 	return mcp.Tool{}, false
+}
+
+// promptList is what the server offers as prompts, if it offers any.
+func (u *upstream) promptList() []mcp.Prompt {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]mcp.Prompt(nil), u.prompts...)
+}
+
+// resourceList is what the server offers as resources, if it offers any.
+func (u *upstream) resourceList() []mcp.Resource {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]mcp.Resource(nil), u.resources...)
+}
+
+// templateList is what the server offers as resource templates.
+func (u *upstream) templateList() []mcp.ResourceTemplate {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]mcp.ResourceTemplate(nil), u.templates...)
+}
+
+// getPrompt fetches one prompt from the server.
+func (u *upstream) getPrompt(ctx context.Context, name string, arguments map[string]string) (*mcp.GetPromptResult, error) {
+	u.mu.Lock()
+	mcpClient := u.client
+	u.mu.Unlock()
+	if mcpClient == nil {
+		return nil, fmt.Errorf("%s: not connected", u.cfg.Name)
+	}
+	request := mcp.GetPromptRequest{}
+	request.Params.Name = name
+	request.Params.Arguments = arguments
+	return mcpClient.GetPrompt(ctx, request)
+}
+
+// readResource reads one resource from the server.
+func (u *upstream) readResource(ctx context.Context, uri string) ([]mcp.ResourceContents, error) {
+	u.mu.Lock()
+	mcpClient := u.client
+	u.mu.Unlock()
+	if mcpClient == nil {
+		return nil, fmt.Errorf("%s: not connected", u.cfg.Name)
+	}
+	request := mcp.ReadResourceRequest{}
+	request.Params.URI = uri
+	result, err := mcpClient.ReadResource(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	return result.Contents, nil
 }
 
 // close ends the connection. A connection with calls in flight is ended when

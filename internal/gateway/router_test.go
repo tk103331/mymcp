@@ -36,6 +36,54 @@ func upstreamServer(t *testing.T, tools map[string]string) string {
 			return mcp.NewToolResultText(request.Params.Name + ":" + text), nil
 		})
 	}
+	return serveUpstream(t, upstream)
+}
+
+// fullServer starts an MCP server with a tool, a prompt, a resource and a
+// resource template, and returns its base URL and the server itself.
+func fullServer(t *testing.T) (string, *server.MCPServer) {
+	t.Helper()
+	upstream := server.NewMCPServer("demo", "1.0.0",
+		server.WithToolCapabilities(true),
+		server.WithPromptCapabilities(true),
+		server.WithResourceCapabilities(false, true),
+	)
+	upstream.AddTool(mcp.NewTool("echo", mcp.WithDescription("Echo text back")),
+		func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText("echo"), nil
+		})
+	upstream.AddPrompt(mcp.NewPrompt("greet",
+		mcp.WithPromptDescription("Greet someone"),
+		mcp.WithArgument("name", mcp.ArgumentDescription("Who to greet"), mcp.RequiredArgument()),
+	), func(ctx context.Context, request mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		name := request.Params.Arguments["name"]
+		return &mcp.GetPromptResult{
+			Description: "A greeting",
+			Messages: []mcp.PromptMessage{
+				mcp.NewPromptMessage(mcp.RoleUser, mcp.NewTextContent("Hello, "+name+"!")),
+			},
+		}, nil
+	})
+	upstream.AddResource(mcp.NewResource("memo://notes/1", "First note",
+		mcp.WithResourceDescription("A note"), mcp.WithMIMEType("text/plain")),
+		func(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+			return []mcp.ResourceContents{mcp.TextResourceContents{
+				URI: "memo://notes/1", MIMEType: "text/plain", Text: "hello notes",
+			}}, nil
+		})
+	upstream.AddResourceTemplate(mcp.NewResourceTemplate("memo://notes/{id}", "Note by id",
+		mcp.WithTemplateDescription("Any note")),
+		func(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+			return []mcp.ResourceContents{mcp.TextResourceContents{
+				URI: request.Params.URI, MIMEType: "text/plain", Text: "note body",
+			}}, nil
+		})
+	return serveUpstream(t, upstream), upstream
+}
+
+// serveUpstream serves an MCP server over SSE and returns its base URL.
+func serveUpstream(t *testing.T, upstream *server.MCPServer) string {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -103,6 +151,244 @@ func TestRouterSaysWhatItServes(t *testing.T) {
 	if !strings.Contains(instructions, "Tools of default") {
 		t.Fatalf("instructions = %q", instructions)
 	}
+}
+
+func TestRouterServesPromptsAndResources(t *testing.T) {
+	base, _ := fullServer(t)
+	db, secretStore := testStore(t)
+	ctx := context.Background()
+	if _, err := db.UpsertServer(ctx, &store.Server{
+		Name: "demo", Transport: "sse", URL: base + "/sse", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AttachServer(ctx, "default", "demo", true); err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(Options{Profile: "default", Store: db, Secrets: secretStore, BaseURL: "http://gateway",
+		RefreshInterval: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+
+	gatewayHTTP := httptest.NewServer(g.Handler())
+	defer gatewayHTTP.Close()
+	mcpClient := connect(t, gatewayHTTP.URL+"/mcp/default")
+	result, err := mcpClient.Initialize(ctx, initializeRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Capabilities.Prompts == nil || result.Capabilities.Resources == nil {
+		t.Fatalf("capabilities = %+v", result.Capabilities)
+	}
+
+	// The server's prompt is there under the gateway's name, and asking
+	// for it runs it upstream.
+	prompts, err := mcpClient.ListPrompts(ctx, mcp.ListPromptsRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prompts.Prompts) != 1 || prompts.Prompts[0].Name != "demo__greet" {
+		t.Fatalf("prompts = %+v", prompts.Prompts)
+	}
+	getPrompt := mcp.GetPromptRequest{}
+	getPrompt.Params.Name = "demo__greet"
+	getPrompt.Params.Arguments = map[string]string{"name": "World"}
+	prompt, err := mcpClient.GetPrompt(ctx, getPrompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prompt.Messages) != 1 {
+		t.Fatalf("prompt messages = %+v", prompt.Messages)
+	}
+	if text, ok := prompt.Messages[0].Content.(mcp.TextContent); !ok || text.Text != "Hello, World!" {
+		t.Fatalf("prompt content = %+v", prompt.Messages[0].Content)
+	}
+
+	// Resources are listed and read behind the gateway's URI.
+	resources, err := mcpClient.ListResources(ctx, mcp.ListResourcesRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resources.Resources) != 1 || resources.Resources[0].URI != "mymcp://demo/memo://notes/1" {
+		t.Fatalf("resources = %+v", resources.Resources)
+	}
+	read := mcp.ReadResourceRequest{}
+	read.Params.URI = "mymcp://demo/memo://notes/1"
+	contents, err := mcpClient.ReadResource(ctx, read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(contents.Contents) != 1 {
+		t.Fatalf("contents = %+v", contents.Contents)
+	}
+	if note, ok := contents.Contents[0].(mcp.TextResourceContents); !ok ||
+		note.Text != "hello notes" || note.URI != "mymcp://demo/memo://notes/1" {
+		t.Fatalf("note = %+v", contents.Contents[0])
+	}
+
+	// Templates are listed namespaced, and a URI filled from one reads
+	// through the gateway.
+	templates, err := mcpClient.ListResourceTemplates(ctx, mcp.ListResourceTemplatesRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(templates.ResourceTemplates) != 1 ||
+		templates.ResourceTemplates[0].URITemplate.Raw() != "mymcp://demo/memo://notes/{id}" {
+		t.Fatalf("templates = %+v", templates.ResourceTemplates)
+	}
+	read.Params.URI = "mymcp://demo/memo://notes/42"
+	contents, err = mcpClient.ReadResource(ctx, read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if note, ok := contents.Contents[0].(mcp.TextResourceContents); !ok || note.Text != "note body" {
+		t.Fatalf("template note = %+v", contents.Contents[0])
+	}
+}
+
+func TestRouterHidesLocalOnlyPromptsAndResourcesFromRemoteCallers(t *testing.T) {
+	base, _ := fullServer(t)
+	db, secretStore := testStore(t)
+	ctx := context.Background()
+	if _, err := db.UpsertServer(ctx, &store.Server{
+		Name: "demo", Transport: "sse", URL: base + "/sse", Enabled: true, LocalOnly: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AttachServer(ctx, "default", "demo", true); err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(Options{Profile: "default", Store: db, Secrets: secretStore, BaseURL: "http://gateway",
+		RefreshInterval: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+
+	inner := g.Handler()
+	// Pretend every request comes from another computer.
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inner.ServeHTTP(w, r.WithContext(WithRemote(r.Context(), true)))
+	}))
+	defer remote.Close()
+	mcpClient := connect(t, remote.URL+"/mcp/default")
+	if _, err := mcpClient.Initialize(ctx, initializeRequest()); err != nil {
+		t.Fatal(err)
+	}
+	prompts, err := mcpClient.ListPrompts(ctx, mcp.ListPromptsRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prompts.Prompts) != 0 {
+		t.Fatalf("remote prompts = %+v", prompts.Prompts)
+	}
+	resources, err := mcpClient.ListResources(ctx, mcp.ListResourcesRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resources.Resources) != 0 {
+		t.Fatalf("remote resources = %+v", resources.Resources)
+	}
+	templates, err := mcpClient.ListResourceTemplates(ctx, mcp.ListResourceTemplatesRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(templates.ResourceTemplates) != 0 {
+		t.Fatalf("remote templates = %+v", templates.ResourceTemplates)
+	}
+	// Knowing the name anyway does not help a remote caller.
+	getPrompt := mcp.GetPromptRequest{}
+	getPrompt.Params.Name = "demo__greet"
+	if _, err := mcpClient.GetPrompt(ctx, getPrompt); err == nil {
+		t.Fatal("a remote caller got a local-only prompt")
+	}
+	read := mcp.ReadResourceRequest{}
+	read.Params.URI = "mymcp://demo/memo://notes/1"
+	if _, err := mcpClient.ReadResource(ctx, read); err == nil {
+		t.Fatal("a remote caller read a local-only resource")
+	}
+}
+
+// TestRouterServesPromptsAddedLater checks that a prompt the upstream gains
+// while the gateway is running reaches the clients without a restart, both
+// through the upstream's notification and the periodic registry check.
+func TestRouterServesPromptsAddedLater(t *testing.T) {
+	base, remote := fullServer(t)
+	db, secretStore := testStore(t)
+	ctx := context.Background()
+	if _, err := db.UpsertServer(ctx, &store.Server{
+		Name: "demo", Transport: "sse", URL: base + "/sse", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AttachServer(ctx, "default", "demo", true); err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(Options{Profile: "default", Store: db, Secrets: secretStore, BaseURL: "http://gateway",
+		RefreshInterval: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+
+	gatewayHTTP := httptest.NewServer(g.Handler())
+	defer gatewayHTTP.Close()
+	mcpClient := connect(t, gatewayHTTP.URL+"/mcp/default", transport.WithContinuousListening())
+	changed := make(chan bool, 4)
+	mcpClient.OnNotification(func(notification mcp.JSONRPCNotification) {
+		if notification.Method == "notifications/prompts/list_changed" {
+			changed <- true
+		}
+	})
+	prompts, err := mcpClient.ListPrompts(ctx, mcp.ListPromptsRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prompts.Prompts) != 1 {
+		t.Fatalf("prompts = %+v", prompts.Prompts)
+	}
+
+	remote.AddPrompt(mcp.NewPrompt("later", mcp.WithPromptDescription("Added later")),
+		func(ctx context.Context, request mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+			return &mcp.GetPromptResult{Messages: []mcp.PromptMessage{
+				mcp.NewPromptMessage(mcp.RoleUser, mcp.NewTextContent("later")),
+			}}, nil
+		})
+	// The notification wakes the gateway, and the following sync rebuilds
+	// its tables.
+	var listed []mcp.Prompt
+	for i := 0; i < 100; i++ {
+		g.sync(ctx)
+		list, err := mcpClient.ListPrompts(ctx, mcp.ListPromptsRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		listed = list.Prompts
+		if len(listed) == 2 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if len(listed) != 2 {
+		t.Fatalf("prompts after change = %+v", listed)
+	}
+	names := map[string]bool{}
+	for _, prompt := range listed {
+		names[prompt.Name] = true
+	}
+	if !names["demo__greet"] || !names["demo__later"] {
+		t.Fatalf("prompt names = %+v", listed)
+	}
+	select {
+	case <-changed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client was not told its prompts changed")
+	}
+	// Close the client first: its listening stream keeps the server's
+	// connection open.
+	mcpClient.Close()
 }
 
 func TestRouterServesNewServersWithoutRestart(t *testing.T) {
