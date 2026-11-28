@@ -4,22 +4,20 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/mark3labs/mcp-go/client"
-	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
-	"github.com/tk103331/mymcp/internal/oauth"
 	"github.com/tk103331/mymcp/internal/secrets"
 	"github.com/tk103331/mymcp/internal/store"
 )
@@ -31,6 +29,21 @@ var Version = "0.1.0"
 const (
 	defaultToolThreshold = 10
 	reapEvery            = 30 * time.Second
+	defaultRefresh       = 5 * time.Second
+	defaultCallTimeout   = 50 * time.Second
+	// retryEvery is how long the gateway waits before it tries a server
+	// that failed again.
+	retryEvery = 30 * time.Second
+	// discoverEvery is how often the tools of a running server are listed
+	// again, so a server that changes its tools is followed.
+	discoverEvery = 30 * time.Second
+)
+
+// The two tools a client is given in place of every tool, once a profile has
+// more tools than it should send on every request.
+const (
+	findToolName = "mymcp_find_tools"
+	callToolName = "mymcp_call_tool"
 )
 
 // Options builds one profile's gateway.
@@ -38,46 +51,57 @@ type Options struct {
 	Profile string
 	Store   *store.DB
 	Secrets *secrets.Store
+	// Pool is the connection pool every profile shares. One is built when
+	// it is not given.
+	Pool    *Pool
 	BaseURL string
 	// ToolSearch exposes find_tools/call_tool instead of every tool once a
 	// profile has more than ToolSearchThreshold tools.
 	ToolSearch          bool
 	ToolSearchThreshold int
+	// CallTimeout is how long one tool call may take.
+	CallTimeout time.Duration
+	// RefreshInterval is how often the gateway looks at the registry for
+	// servers that were added, edited or removed.
+	RefreshInterval time.Duration
 }
 
 // Gateway is the MCP server of one profile.
 type Gateway struct {
-	profile   string
-	store     *store.DB
-	secrets   *secrets.Store
-	baseURL   string
-	mcp       *server.MCPServer
-	upstreams map[string]*upstream
-	routes    map[string]route
-	errors    map[string]string
-	search    bool
-	threshold int
-	stop      chan struct{}
-	closeOnce sync.Once
-	mu        sync.RWMutex
-}
-
-type upstream struct {
-	mu           sync.Mutex
-	server       *store.Server
-	client       client.MCPClient
-	info         mcp.Implementation
-	capabilities mcp.ServerCapabilities
-	instructions string
-	tools        []mcp.Tool
-	lastUsed     time.Time
-	inFlight     int
+	profile     string
+	store       *store.DB
+	secrets     *secrets.Store
+	pool        *Pool
+	baseURL     string
+	mcp         *server.MCPServer
+	upstreams   map[string]*upstream
+	servers     map[string]*store.Server
+	attempts    map[string]time.Time
+	discoveries map[string]time.Time
+	routes      map[string]route
+	views       []serverView
+	errors      map[string]string
+	state       string
+	search      bool
+	sessions    map[string]server.ClientSession
+	levels      map[string]mcp.LoggingLevel
+	toolSearch  bool
+	threshold   int
+	callTimeout time.Duration
+	refresh     time.Duration
+	stop        chan struct{}
+	closed      bool
+	syncWg      sync.WaitGroup
+	closeOnce   sync.Once
+	mu          sync.RWMutex
 }
 
 type route struct {
-	upstream *upstream
-	tool     string
-	name     string
+	upstream  *upstream
+	tool      string
+	name      string
+	server    string
+	localOnly bool
 }
 
 // ToolInfo describes one aggregated tool for inspection and debugging.
@@ -109,20 +133,19 @@ type ServerDetail struct {
 // ServerDetail starts the upstream when needed and returns its tools,
 // prompts, resources and resource templates.
 func (g *Gateway) ServerDetail(ctx context.Context, server string) (*ServerDetail, error) {
+	g.mu.RLock()
 	up := g.upstreams[server]
+	g.mu.RUnlock()
 	if up == nil {
 		return nil, fmt.Errorf("server %q not found in profile %q", server, g.profile)
 	}
-	up.mu.Lock()
-	if up.client == nil {
-		if err := g.open(up); err != nil {
-			up.mu.Unlock()
-			return nil, err
-		}
+	if err := up.connect(g.secrets); err != nil {
+		return nil, err
 	}
+	up.mu.Lock()
 	up.inFlight++
 	up.lastUsed = time.Now()
-	client := up.client
+	mcpClient := up.client
 	info := up.info
 	caps := up.capabilities
 	instructions := up.instructions
@@ -140,7 +163,7 @@ func (g *Gateway) ServerDetail(ctx context.Context, server string) (*ServerDetai
 	}
 	if caps.Prompts != nil {
 		callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		result, err := client.ListPrompts(callCtx, mcp.ListPromptsRequest{})
+		result, err := mcpClient.ListPrompts(callCtx, mcp.ListPromptsRequest{})
 		cancel()
 		if err != nil {
 			detail.Errors = addDetailError(detail.Errors, "prompts", err)
@@ -150,7 +173,7 @@ func (g *Gateway) ServerDetail(ctx context.Context, server string) (*ServerDetai
 	}
 	if caps.Resources != nil {
 		callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		result, err := client.ListResources(callCtx, mcp.ListResourcesRequest{})
+		result, err := mcpClient.ListResources(callCtx, mcp.ListResourcesRequest{})
 		cancel()
 		if err != nil {
 			detail.Errors = addDetailError(detail.Errors, "resources", err)
@@ -158,7 +181,7 @@ func (g *Gateway) ServerDetail(ctx context.Context, server string) (*ServerDetai
 			detail.Resources = result.Resources
 		}
 		callCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
-		templates, err := client.ListResourceTemplates(callCtx, mcp.ListResourceTemplatesRequest{})
+		templates, err := mcpClient.ListResourceTemplates(callCtx, mcp.ListResourceTemplatesRequest{})
 		cancel()
 		if err != nil {
 			detail.Errors = addDetailError(detail.Errors, "resourceTemplates", err)
@@ -184,164 +207,502 @@ func New(opts Options) (*Gateway, error) {
 	if threshold <= 0 {
 		threshold = defaultToolThreshold
 	}
+	callTimeout := opts.CallTimeout
+	if callTimeout <= 0 {
+		callTimeout = defaultCallTimeout
+	}
+	refresh := opts.RefreshInterval
+	if refresh == 0 {
+		refresh = defaultRefresh
+	}
+	if refresh < 0 {
+		refresh = 0
+	}
+	pool := opts.Pool
+	if pool == nil {
+		pool = NewPool(opts.Secrets)
+	}
 	g := &Gateway{
-		profile:   opts.Profile,
-		store:     opts.Store,
-		secrets:   opts.Secrets,
-		baseURL:   opts.BaseURL,
-		mcp:       server.NewMCPServer("mymcp", Version),
-		upstreams: map[string]*upstream{},
-		routes:    map[string]route{},
-		errors:    map[string]string{},
-		threshold: threshold,
-		stop:      make(chan struct{}),
+		profile:     opts.Profile,
+		store:       opts.Store,
+		secrets:     opts.Secrets,
+		pool:        pool,
+		baseURL:     opts.BaseURL,
+		upstreams:   map[string]*upstream{},
+		servers:     map[string]*store.Server{},
+		attempts:    map[string]time.Time{},
+		discoveries: map[string]time.Time{},
+		routes:      map[string]route{},
+		errors:      map[string]string{},
+		sessions:    map[string]server.ClientSession{},
+		levels:      map[string]mcp.LoggingLevel{},
+		toolSearch:  opts.ToolSearch,
+		threshold:   threshold,
+		callTimeout: callTimeout,
+		refresh:     refresh,
+		stop:        make(chan struct{}),
 	}
-	servers, err := opts.Store.ServersForProfile(context.Background(), opts.Profile)
+	g.mcp = server.NewMCPServer("mymcp", Version,
+		server.WithToolCapabilities(true),
+		server.WithLogging(),
+		server.WithHooks(g.hooks()),
+	)
+	g.sync(context.Background())
+	// The pool reaps idle connections for every profile at once.
+	go g.refreshLoop()
+	return g, nil
+}
+
+// hooks are the gateway's own answers to what a client asks.
+func (g *Gateway) hooks() *server.Hooks {
+	hooks := &server.Hooks{}
+	// The client is told what is behind the endpoint.
+	hooks.AddAfterInitialize(func(ctx context.Context, id any, message *mcp.InitializeRequest, result *mcp.InitializeResult) {
+		result.Instructions = g.instructionsFor(RemoteFromContext(ctx))
+	})
+	// A client that sends every tool on every request is given two tools in
+	// their place, once the profile has more tools than that is worth.
+	hooks.AddAfterListTools(func(ctx context.Context, id any, message *mcp.ListToolsRequest, result *mcp.ListToolsResult) {
+		g.mu.RLock()
+		routes := g.routes
+		views := g.views
+		search := g.search
+		g.mu.RUnlock()
+		remote := RemoteFromContext(ctx)
+		if remote {
+			// A caller on another computer is not given servers that act
+			// as this computer's user.
+			visible := result.Tools[:0]
+			for _, tool := range result.Tools {
+				if r, ok := routes[tool.Name]; ok && r.localOnly {
+					continue
+				}
+				visible = append(visible, tool)
+			}
+			result.Tools = visible
+		}
+		if !search {
+			return
+		}
+		tools := []mcp.Tool{findTool(g.visibleViews(remote, views)), callTool(views)}
+		// Tools a server marks as always loaded are never deferred behind
+		// a tool search: Claude Code and Antigravity keep them whole.
+		for _, tool := range g.alwaysLoadedTools() {
+			if r, ok := routes[tool.Name]; remote && ok && r.localOnly {
+				continue
+			}
+			tools = append(tools, tool)
+		}
+		result.Tools = tools
+	})
+	// The clients that listen for what the gateway says.
+	hooks.AddOnRegisterSession(func(ctx context.Context, session server.ClientSession) {
+		g.mu.Lock()
+		g.sessions[session.SessionID()] = session
+		g.mu.Unlock()
+	})
+	hooks.AddOnUnregisterSession(func(ctx context.Context, session server.ClientSession) {
+		g.mu.Lock()
+		delete(g.sessions, session.SessionID())
+		delete(g.levels, session.SessionID())
+		g.mu.Unlock()
+	})
+	// A client can set the level of log lines it wants from its calls.
+	hooks.AddAfterSetLevel(func(ctx context.Context, id any, message *mcp.SetLevelRequest, result *mcp.EmptyResult) {
+		session := server.ClientSessionFromContext(ctx)
+		if session == nil {
+			return
+		}
+		g.mu.Lock()
+		g.levels[session.SessionID()] = message.Params.Level
+		g.mu.Unlock()
+	})
+	return hooks
+}
+
+// alwaysLoadedTools are the tools a server marks as never deferred behind a
+// tool search. They are listed beside the two tools of the search itself.
+func (g *Gateway) alwaysLoadedTools() []mcp.Tool {
+	g.mu.RLock()
+	routes := g.routes
+	g.mu.RUnlock()
+	names := make([]string, 0, len(routes))
+	for name := range routes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]mcp.Tool, 0, len(names))
+	for _, name := range names {
+		r := routes[name]
+		tool, ok := r.upstream.toolNamed(r.tool)
+		if !ok || !alwaysLoaded(tool) {
+			continue
+		}
+		tool.Name = name
+		out = append(out, tool)
+	}
+	return out
+}
+
+// alwaysLoaded says whether a server marked a tool as never deferred.
+func alwaysLoaded(tool mcp.Tool) bool {
+	if tool.Meta == nil {
+		return false
+	}
+	return tool.Meta.AdditionalFields["anthropic/alwaysLoad"] == true ||
+		tool.Meta.AdditionalFields["antigravity/alwaysLoad"] == true
+}
+
+// notifyToolsChanged tells the clients that listen that the tools of the
+// profile changed.
+func (g *Gateway) notifyToolsChanged() {
+	notification := mcp.JSONRPCNotification{
+		JSONRPC: mcp.JSONRPC_VERSION,
+		Notification: mcp.Notification{
+			Method: "notifications/tools/list_changed",
+		},
+	}
+	g.mu.RLock()
+	sessions := make([]server.ClientSession, 0, len(g.sessions))
+	for _, session := range g.sessions {
+		// mcp-go already told the sessions it knows are initialized.
+		// A Streamable HTTP listening session is not, so tell it here.
+		if session.Initialized() {
+			continue
+		}
+		sessions = append(sessions, session)
+	}
+	g.mu.RUnlock()
+	for _, session := range sessions {
+		select {
+		case session.NotificationChannel() <- notification:
+		default:
+			// The client is not keeping up: it will list the tools again.
+		}
+	}
+}
+
+// sync brings the profile's servers in line with the registry: servers that
+// were added are started, servers that were edited are started again and
+// servers that were removed are ended.
+func (g *Gateway) sync(ctx context.Context) {
+	g.syncWg.Add(1)
+	defer g.syncWg.Done()
+	g.mu.RLock()
+	shuttingDown := g.closed
+	g.mu.RUnlock()
+	if shuttingDown {
+		return
+	}
+	servers, err := g.store.ServersForProfile(ctx, g.profile)
 	if err != nil {
-		return nil, err
+		log.Printf("profile %s: %v", g.profile, err)
+		return
 	}
-	// Open servers in parallel, with a small cap, so one slow or broken
-	// upstream does not delay the whole gateway by its timeout.
+	wanted := make(map[string]*store.Server, len(servers))
+	for _, cfg := range servers {
+		wanted[cfg.Name] = cfg
+	}
+
+	g.mu.RLock()
+	current := make(map[string]*store.Server, len(g.servers))
+	for name, cfg := range g.servers {
+		current[name] = cfg
+	}
+	g.mu.RUnlock()
+
+	// Servers that left the profile.
+	for name, cfg := range current {
+		if _, ok := wanted[name]; ok {
+			continue
+		}
+		g.mu.Lock()
+		delete(g.servers, name)
+		delete(g.upstreams, name)
+		delete(g.errors, name)
+		delete(g.attempts, name)
+		delete(g.discoveries, name)
+		g.mu.Unlock()
+		g.pool.release(cfg)
+	}
+
+	// Servers that came or changed, or whose tools are due for a new list.
+	type opened struct {
+		name       string
+		up         *upstream
+		err        error
+		rediscover bool
+	}
+	results := make(chan opened, len(servers))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
 	for _, cfg := range servers {
 		cfg := cfg
+		old, existed := current[cfg.Name]
+		switch {
+		case existed && configFingerprint(old) == configFingerprint(cfg):
+			// The server is the same: keep it, unless it failed, in which
+			// case it is tried again now and then.
+			g.mu.RLock()
+			up, running := g.upstreams[cfg.Name]
+			last := g.attempts[cfg.Name]
+			discovered := g.discoveries[cfg.Name]
+			g.mu.RUnlock()
+			if running {
+				if time.Since(discovered) < discoverEvery {
+					continue
+				}
+				// A running server may have changed its tools without
+				// saying so: list them again now and then.
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					err := up.discover()
+					results <- opened{name: cfg.Name, up: up, err: err, rediscover: true}
+				}()
+				continue
+			}
+			if !last.IsZero() && time.Since(last) < retryEvery {
+				continue
+			}
+		case existed:
+			// The server was edited: the old one is released and the new
+			// settings are used from now on.
+			g.pool.release(old)
+			g.mu.Lock()
+			delete(g.upstreams, cfg.Name)
+			delete(g.attempts, cfg.Name)
+			delete(g.discoveries, cfg.Name)
+			g.mu.Unlock()
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			up := &upstream{server: cfg, lastUsed: time.Now()}
-			if err := g.open(up); err != nil {
-				g.mu.Lock()
-				g.errors[cfg.Name] = err.Error()
-				g.mu.Unlock()
-				log.Printf("server %s: %v", cfg.Name, err)
-				return
+			up, err := g.pool.acquire(cfg)
+			if err == nil {
+				err = up.discover()
 			}
-			g.mu.Lock()
-			g.upstreams[cfg.Name] = up
-			g.mu.Unlock()
-			if err := g.discover(up); err != nil {
-				g.mu.Lock()
-				g.errors[cfg.Name] = err.Error()
-				g.mu.Unlock()
-				log.Printf("server %s tools: %v", cfg.Name, err)
-			}
+			results <- opened{name: cfg.Name, up: up, err: err}
 		}()
 	}
 	wg.Wait()
-	g.search = opts.ToolSearch && len(g.routes) > threshold
-	if g.search {
-		g.registerSearch()
-	} else {
-		g.registerAll()
+	close(results)
+
+	for result := range results {
+		g.mu.RLock()
+		shuttingDown := g.closed
+		g.mu.RUnlock()
+		if shuttingDown {
+			if result.up != nil && !result.rediscover {
+				g.pool.release(wanted[result.name])
+			}
+			continue
+		}
+		g.mu.Lock()
+		g.servers[result.name] = wanted[result.name]
+		g.discoveries[result.name] = time.Now()
+		if result.err != nil {
+			if result.rediscover {
+				// The server is still good; a list that failed once says
+				// nothing about the tools it served before.
+				g.mu.Unlock()
+				log.Printf("server %s tools: %v", result.name, result.err)
+				continue
+			}
+			g.errors[result.name] = result.err.Error()
+			g.attempts[result.name] = time.Now()
+			delete(g.upstreams, result.name)
+			g.mu.Unlock()
+			// The server did not join the profile: let go of the pool's
+			// connection, so a later try starts with a clean one.
+			g.pool.release(wanted[result.name])
+			log.Printf("server %s: %v", result.name, result.err)
+			continue
+		}
+		g.upstreams[result.name] = result.up
+		g.attempts[result.name] = time.Time{}
+		delete(g.errors, result.name)
+		g.mu.Unlock()
 	}
-	go g.reapLoop()
-	return g, nil
+
+	// The tool table is only rebuilt when something changed, so a client is
+	// not told its tools changed every few seconds.
+	g.mu.RLock()
+	state := g.stateFingerprintLocked()
+	known := g.state
+	shuttingDown = g.closed
+	g.mu.RUnlock()
+	if shuttingDown || state == known {
+		return
+	}
+	g.rebuild()
 }
 
-// open dials and initializes an upstream.
-func (g *Gateway) open(up *upstream) error {
-	up.client = nil
-	cfg := up.server
-	env, err := g.secrets.ResolveMap(cfg.Env)
-	if err != nil {
-		return err
-	}
-	headers, err := g.secrets.ResolveMap(cfg.Headers)
-	if err != nil {
-		return err
-	}
-	if cfg.OAuth != nil && cfg.Transport != "stdio" {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		token, err := oauth.AccessToken(ctx, cfg.OAuth, cfg.Name, g.secrets, http.DefaultClient)
-		cancel()
-		if err != nil {
-			return err
-		}
-		if headers == nil {
-			headers = map[string]string{}
-		}
-		headers["Authorization"] = "Bearer " + token
-	}
-	var mcpClient client.MCPClient
-	switch cfg.Transport {
-	case "stdio":
-		command, args := stdioCommand(cfg, env)
-		mcpClient, err = client.NewStdioMCPClient(command, mergeEnv(os.Environ(), env), args...)
-		if err != nil {
-			return err
-		}
-	case "http":
-		transportClient, err := transport.NewStreamableHTTP(cfg.URL, transport.WithHTTPHeaders(headers))
-		if err != nil {
-			return err
-		}
-		mcpClient = client.NewClient(transportClient)
-	case "sse":
-		transportClient, err := transport.NewSSE(cfg.URL, transport.WithHeaders(headers))
-		if err != nil {
-			return err
-		}
-		mcpClient = client.NewClient(transportClient)
-	default:
-		return fmt.Errorf("unknown transport %q", cfg.Transport)
-	}
-	starter, ok := mcpClient.(interface{ Start(context.Context) error })
-	if !ok {
-		mcpClient.Close()
-		return fmt.Errorf("%s: client does not start", cfg.Name)
-	}
-	// The SSE/HTTP stream lives as long as the client, not just this handshake.
-	if err := starter.Start(context.Background()); err != nil {
-		mcpClient.Close()
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	initRequest := mcp.InitializeRequest{}
-	initRequest.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
-	initRequest.Params.ClientInfo = mcp.Implementation{Name: "mymcp", Version: Version}
-	result, err := mcpClient.Initialize(ctx, initRequest)
-	if err != nil {
-		mcpClient.Close()
-		return err
-	}
-	up.client, up.info, up.lastUsed = mcpClient, result.ServerInfo, time.Now()
-	up.capabilities, up.instructions = result.Capabilities, result.Instructions
+// rebuild makes the tool table and the description from the servers the
+// profile has now.
+func (g *Gateway) rebuild() {
 	g.mu.Lock()
-	delete(g.errors, cfg.Name)
+	names := make([]string, 0, len(g.upstreams))
+	for name := range g.upstreams {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	routes := make(map[string]route, len(g.upstreams))
+	views := make([]serverView, 0, len(names))
+	used := map[string]bool{}
+	for _, name := range names {
+		up := g.upstreams[name]
+		disabled := map[string]bool{}
+		if cfg := g.servers[name]; cfg != nil {
+			for _, toolName := range cfg.DisabledTools {
+				disabled[toolName] = true
+			}
+		}
+		view := serverView{name: name, about: up.about()}
+		for _, tool := range up.toolList() {
+			if disabled[tool.Name] {
+				continue
+			}
+			routeName := uniqueToolName(used, name, tool.Name)
+			cfg := g.servers[name]
+			routes[routeName] = route{upstream: up, tool: tool.Name, name: routeName,
+				server: name, localOnly: cfg != nil && cfg.LocalOnly}
+			view.tools = append(view.tools, toolView{
+				name: routeName, server: name, tool: tool.Name,
+				description: tool.Description, schema: tool.InputSchema,
+			})
+		}
+		views = append(views, view)
+	}
+	g.routes = routes
+	g.views = views
+	g.search = g.toolSearch && len(routes) > g.threshold
+	g.state = g.stateFingerprintLocked()
 	g.mu.Unlock()
-	return nil
+	g.applyTools()
 }
 
-func (g *Gateway) discover(up *upstream) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	list, err := up.client.ListTools(ctx, mcp.ListToolsRequest{})
-	if err != nil {
-		return err
+// stateFingerprintLocked is what the profile serves now. The caller holds
+// the lock.
+func (g *Gateway) stateFingerprintLocked() string {
+	hash := sha256.New()
+	names := make([]string, 0, len(g.servers))
+	for name := range g.servers {
+		names = append(names, name)
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	up.tools = list.Tools
-	delete(g.errors, up.server.Name)
-	for _, tool := range list.Tools {
-		namespaced := g.uniqueToolName(up.server.Name, tool.Name)
-		g.routes[namespaced] = route{upstream: up, tool: tool.Name, name: namespaced}
+	sort.Strings(names)
+	for _, name := range names {
+		hash.Write([]byte(name))
+		hash.Write([]byte(configFingerprint(g.servers[name])))
+		up, ok := g.upstreams[name]
+		if !ok {
+			continue
+		}
+		hash.Write([]byte(up.about()))
+		for _, tool := range up.toolList() {
+			// A tool's description or inputSchema may change without its
+			// name: hash the whole tool, not just its name.
+			raw, _ := json.Marshal(tool)
+			hash.Write(raw)
+		}
 	}
-	return nil
+	return hex.EncodeToString(hash.Sum(nil))
 }
 
-func (g *Gateway) uniqueToolName(serverName, toolName string) string {
-	base := sanitizeName(serverName) + "__" + sanitizeName(toolName)
+// applyTools gives the MCP server the tools the profile has now. The clients
+// are told the list changed.
+func (g *Gateway) applyTools() {
+	g.mu.RLock()
+	routes := g.routes
+	views := g.views
+	search := g.search
+	g.mu.RUnlock()
+
+	names := make([]string, 0, len(routes))
+	for name := range routes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	tools := make([]server.ServerTool, 0, len(names)+2)
+	for _, name := range names {
+		r := routes[name]
+		tool, ok := r.upstream.toolNamed(r.tool)
+		if !ok {
+			continue
+		}
+		tool.Name = name
+		tools = append(tools, server.ServerTool{Tool: tool, Handler: g.routeHandler(r)})
+	}
+	if search {
+		tools = append(tools,
+			server.ServerTool{Tool: findTool(views), Handler: g.findHandler},
+			server.ServerTool{Tool: callTool(views), Handler: g.callToolHandler},
+		)
+	}
+	g.mcp.SetTools(tools...)
+	g.notifyToolsChanged()
+}
+
+// instructions is what the gateway tells a client that asks what is behind
+// the endpoint.
+func (g *Gateway) instructionsFor(remote bool) string {
+	g.mu.RLock()
+	views := g.views
+	search := g.search
+	servers := g.servers
+	g.mu.RUnlock()
+	description := ""
+	if profile, err := g.store.Profile(context.Background(), g.profile); err == nil {
+		description = profile.Description
+	}
+	text := describeInstructions(g.profile, description, g.visibleViews(remote, views), search)
+	if remote {
+		held := 0
+		for _, cfg := range servers {
+			if cfg.LocalOnly {
+				held++
+			}
+		}
+		if held > 0 {
+			text += " " + fmt.Sprintf("%d server(s) that act as this computer's user are hidden from callers that are not local.", held)
+		}
+	}
+	return text
+}
+
+// visibleViews are the servers a caller may see. A caller on another
+// computer is not given servers marked as local only.
+func (g *Gateway) visibleViews(remote bool, views []serverView) []serverView {
+	if !remote {
+		return views
+	}
+	g.mu.RLock()
+	servers := g.servers
+	g.mu.RUnlock()
+	out := make([]serverView, 0, len(views))
+	for _, view := range views {
+		if cfg := servers[view.name]; cfg != nil && cfg.LocalOnly {
+			continue
+		}
+		out = append(out, view)
+	}
+	return out
+}
+
+// uniqueToolName is the name the router gives a server's tool, as no other
+// tool shares it.
+func uniqueToolName(used map[string]bool, server, tool string) string {
+	base := sanitizeName(server) + "__" + sanitizeName(tool)
 	if len(base) > 64 {
 		base = base[:64]
 	}
 	name := base
 	for i := 2; ; i++ {
-		if _, exists := g.routes[name]; !exists {
+		if !used[name] {
 			return name
 		}
 		suffix := fmt.Sprintf("_%d", i)
@@ -375,16 +736,10 @@ func (g *Gateway) Tools() []ToolInfo {
 	defer g.mu.RUnlock()
 	out := make([]ToolInfo, 0, len(g.routes))
 	for name, r := range g.routes {
-		var tool mcp.Tool
-		for _, candidate := range r.upstream.tools {
-			if candidate.Name == r.tool {
-				tool = candidate
-				break
-			}
-		}
+		tool, _ := r.upstream.toolNamed(r.tool)
 		schema, _ := json.Marshal(tool.InputSchema)
 		out = append(out, ToolInfo{
-			Name: name, Server: r.upstream.server.Name, Tool: r.tool,
+			Name: name, Server: r.upstream.cfg.Name, Tool: r.tool,
 			Description: tool.Description, InputSchema: schema,
 		})
 	}
@@ -400,18 +755,17 @@ func (g *Gateway) Tools() []ToolInfo {
 // CallTool invokes an aggregated tool by name, as the gateway does for MCP
 // clients, and records the call in the usage log.
 func (g *Gateway) CallTool(ctx context.Context, name string, args map[string]any) (*mcp.CallToolResult, error) {
-	r, err := g.route(name)
+	r, err := g.resolve(name)
 	if err != nil {
 		return nil, err
 	}
-	request := mcp.CallToolRequest{}
-	request.Params.Name = r.tool
-	request.Params.Arguments = args
-	return g.invoke(ctx, r, request)
+	return g.invoke(ctx, r, args, nil)
 }
 
-// route resolves a namespaced name, or a unique original tool name.
-func (g *Gateway) route(name string) (route, error) {
+// resolve finds the tool a name names: the name the router gives it, the
+// name the server gives it when only one tool has it, or the name the agent
+// gives it.
+func (g *Gateway) resolve(name string) (route, error) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	if r, ok := g.routes[name]; ok {
@@ -427,168 +781,294 @@ func (g *Gateway) route(name string) (route, error) {
 	case 1:
 		return matches[0], nil
 	case 0:
-		return route{}, fmt.Errorf("tool %q not found; use mymcp_find_tools", name)
 	default:
-		return route{}, fmt.Errorf("tool %q is ambiguous; use its namespaced name from mymcp_find_tools", name)
+		return route{}, fmt.Errorf("tool %q is ambiguous; use its namespaced name from %s", name, findToolName)
 	}
+	if found := agentNamed(g.routes, name); len(found) == 1 {
+		return found[0], nil
+	} else if len(found) > 1 {
+		return route{}, fmt.Errorf("tool %q is ambiguous; use its namespaced name from %s", name, findToolName)
+	}
+	return route{}, fmt.Errorf("tool %q not found; use %s", name, findToolName)
 }
 
-func (g *Gateway) registerAll() {
-	names := make([]string, 0, len(g.routes))
-	for name := range g.routes {
-		names = append(names, name)
+// agentNamed are the tools whose name the agent's own name for a tool of
+// this router ends with, word for word: a client calls
+// mcp__mymcp__server__tool, and the router calls it server__tool.
+func agentNamed(routes map[string]route, name string) []route {
+	words := strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	})
+	if len(words) < 2 {
+		return nil
 	}
-	sort.Strings(names)
-	for _, name := range names {
-		r := g.routes[name]
-		var tool mcp.Tool
-		for _, candidate := range r.upstream.tools {
-			if candidate.Name == r.tool {
-				tool = candidate
+	var found []route
+	for _, r := range routes {
+		want := strings.Join(strings.FieldsFunc(strings.ToLower(r.name), func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+		}), "")
+		for k := 1; k < len(words); k++ {
+			if strings.Join(words[k:], "") == want {
+				found = append(found, r)
 				break
 			}
 		}
-		tool.Name = name
-		g.mcp.AddTool(tool, g.routeHandler(r))
 	}
+	return found
 }
 
-func (g *Gateway) registerSearch() {
-	findSchema := json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Words to search for"},"server":{"type":"string","description":"Only this server"}},"required":["query"]}`)
-	callSchema := json.RawMessage(`{"type":"object","properties":{"name":{"type":"string","description":"A tool name from find_tools, or its original name"},"arguments":{"type":"object","description":"The tool arguments"}},"required":["name"]}`)
-	g.mcp.AddTool(mcp.NewToolWithRawSchema("mymcp_find_tools",
-		"Find MCP tools by name, server or description. MyMCP exposes tools on demand.", findSchema),
-		g.findHandler)
-	g.mcp.AddTool(mcp.NewToolWithRawSchema("mymcp_call_tool",
-		"Call a tool returned by mymcp_find_tools.", callSchema),
-		g.callToolHandler)
+// findTool is the tool that gives the tools that match what a model looks
+// for.
+func findTool(views []serverView) mcp.Tool {
+	return mcp.NewToolWithRawSchema(findToolName, findDescription(views), json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Words of what you want done, or a tool's name; empty names every tool"},"server":{"type":"string","description":"Only this server's tools"}}}`))
 }
 
+// callTool is the tool that runs a tool by name.
+func callTool(views []serverView) mcp.Tool {
+	return mcp.NewToolWithRawSchema(callToolName,
+		"Runs a tool of the MCP servers behind this one, by the name "+findToolName+" gives it (<server>__<tool>), with arguments as its inputSchema says.",
+		json.RawMessage(`{"type":"object","properties":{"name":{"type":"string","description":"The tool's name, <server>__<tool>"},"arguments":{"type":"object","description":"The tool's arguments, as its inputSchema says"}},"required":["name"]}`))
+}
+
+// findDescription says what there is behind the router and how to look for
+// it, since a model picks a tool by what it is told.
+func findDescription(views []serverView) string {
+	summary := describeSummary(views)
+	how := "Finds the tools of the MCP servers behind this one that match query: words of what you want done, or a tool's name. Gives each match's name, description and parameters (inputSchema); run one with " + callToolName + ". An empty query names every tool."
+	if summary == "" {
+		return how
+	}
+	details := describeDetails(views, 1200)
+	out := summary + "\n" + how
+	if details != "" {
+		out += "\n" + details
+	}
+	return out
+}
+
+// findHandler answers find_tools.
 func (g *Gateway) findHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args, _ := request.Params.Arguments.(map[string]any)
 	query, _ := args["query"].(string)
 	server, _ := args["server"].(string)
-	words := strings.Fields(strings.ToLower(query))
-	type result struct {
-		Name        string `json:"name"`
-		Server      string `json:"server"`
-		Tool        string `json:"tool"`
-		Description string `json:"description,omitempty"`
-		InputSchema any    `json:"inputSchema,omitempty"`
-		Score       int    `json:"-"`
+	tools := g.visibleToolViews(RemoteFromContext(ctx), server)
+	if len(tools) == 0 {
+		if server != "" {
+			return mcp.NewToolResultText("No server called " + server + " is behind this one. Call " +
+				findToolName + " without server for every tool."), nil
+		}
+		return mcp.NewToolResultText("No MCP server behind this one has a tool now."), nil
 	}
-	var results []result
-	for _, r := range g.routes {
-		if server != "" && r.upstream.server.Name != server {
-			continue
-		}
-		var tool mcp.Tool
-		for _, candidate := range r.upstream.tools {
-			if candidate.Name == r.tool {
-				tool = candidate
-				break
-			}
-		}
-		score := 0
-		name := strings.ToLower(r.name)
-		description := strings.ToLower(tool.Description)
-		for _, word := range words {
-			if strings.Contains(name, word) {
-				score += 5
-			}
-			if strings.Contains(strings.ToLower(r.upstream.server.Name), word) {
-				score += 3
-			}
-			if strings.Contains(description, word) {
-				score++
-			}
-		}
-		if query == "" {
-			score = 1
-		}
-		if score == 0 {
-			continue
-		}
-		results = append(results, result{Name: r.name, Server: r.upstream.server.Name, Tool: r.tool, Description: tool.Description, InputSchema: tool.InputSchema, Score: score})
+	if strings.TrimSpace(query) == "" {
+		return mcp.NewToolResultText("Every tool, by name; " + findToolName + " with its name gives its parameters:\n" +
+			describeToolLines(tools)), nil
 	}
-	sort.SliceStable(results, func(i, j int) bool {
-		if results[i].Score != results[j].Score {
-			return results[i].Score > results[j].Score
-		}
-		return results[i].Name < results[j].Name
-	})
-	if len(results) > 20 {
-		results = results[:20]
+	matches := matchTools(tools, query)
+	if len(matches) == 0 {
+		return mcp.NewToolResultText(notFound(tools, query)), nil
 	}
-	raw, _ := json.MarshalIndent(results, "", "  ")
-	return mcp.NewToolResultText(string(raw)), nil
+	full := matches[:min(len(matches), matchFull)]
+	specs := make([]map[string]any, 0, len(full))
+	for _, tool := range full {
+		specs = append(specs, map[string]any{
+			"name":        tool.name,
+			"description": tool.description,
+			"inputSchema": tool.schema,
+		})
+	}
+	raw, _ := json.MarshalIndent(specs, "", "  ")
+	out := "Run one with " + callToolName + ", its name and arguments as its inputSchema says.\n" + string(raw)
+	if more := matches[len(full):min(len(matches), matchFull+matchMore)]; len(more) > 0 {
+		out += "\nAlso matching (" + findToolName + " with a name gives its parameters):\n" + describeToolLines(more)
+	}
+	return mcp.NewToolResultText(out), nil
 }
 
+// notFound says that no tool does what was asked, and what there is.
+func notFound(tools []toolView, query string) string {
+	said, all := serverCounts(tools, describeMax)
+	out := "No tool was found for \"" + query + "\": no tool's name or description has what it asks. " +
+		"Don't call a tool that only sounds close. The servers and their tools: " + said + ". "
+	if !all {
+		out += findToolName + " with an empty query names every tool. "
+	}
+	if nonASCIILetter(query) && !slicesContainsNonASCII(tools) {
+		out += "The tools are named and described in English: " + findToolName + " with English words looks again."
+	} else {
+		out += findToolName + " with other words, a server or a tool's name looks again."
+	}
+	return out
+}
+
+// slicesContainsNonASCII says whether any of the tools is written in a
+// script that is not English.
+func slicesContainsNonASCII(tools []toolView) bool {
+	for _, tool := range tools {
+		if nonASCIILetter(tool.name + " " + tool.server + " " + tool.description) {
+			return true
+		}
+	}
+	return false
+}
+
+// callToolHandler answers call_tool.
 func (g *Gateway) callToolHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args, _ := request.Params.Arguments.(map[string]any)
 	name, _ := args["name"].(string)
+	name = strings.TrimSpace(name)
 	if name == "" {
-		return nil, fmt.Errorf("name is required")
+		return nil, fmt.Errorf("%s needs the name of the tool to run; %s gives the tools' names", callToolName, findToolName)
 	}
-	r, err := g.route(name)
+	// Forward whatever the client sent; some models send the arguments as
+	// a string holding a JSON object.
+	arguments := args["arguments"]
+	if raw, ok := arguments.(string); ok {
+		var parsed any
+		if json.Unmarshal([]byte(strings.TrimSpace(raw)), &parsed) == nil {
+			arguments = parsed
+		}
+	}
+	r, err := g.resolve(name)
 	if err != nil {
-		return nil, err
+		why := fmt.Sprintf("%s could not find a tool called %q.", callToolName, name)
+		if near := nearTools(g.visibleToolViews(RemoteFromContext(ctx), ""), name); len(near) > 0 {
+			why += " Close to it:\n" + describeToolLines(near[:min(len(near), matchFull)])
+		} else {
+			why += " " + findToolName + " gives the tools' names."
+		}
+		return mcp.NewToolResultError(why), nil
 	}
-	call := mcp.CallToolRequest{}
-	call.Params.Name = r.tool
-	call.Params.Arguments = args["arguments"]
-	return g.invoke(ctx, r, call)
+	return g.invoke(ctx, r, arguments, request.Params.Meta)
+}
+
+// visibleToolViews are the tools a caller may see.
+func (g *Gateway) visibleToolViews(remote bool, server string) []toolView {
+	g.mu.RLock()
+	views := g.views
+	servers := g.servers
+	g.mu.RUnlock()
+	server = strings.TrimSpace(server)
+	out := make([]toolView, 0, len(views))
+	for _, view := range views {
+		if server != "" && !strings.EqualFold(view.name, server) {
+			continue
+		}
+		if remote {
+			if cfg := servers[view.name]; cfg != nil && cfg.LocalOnly {
+				continue
+			}
+		}
+		out = append(out, view.tools...)
+	}
+	return out
+}
+
+// toolViews are the tools of the profile, or of one server when it is named.
+func (g *Gateway) toolViews(server string) []toolView {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	server = strings.TrimSpace(server)
+	out := make([]toolView, 0, len(g.views))
+	for _, view := range g.views {
+		if server != "" && !strings.EqualFold(view.name, server) {
+			continue
+		}
+		out = append(out, view.tools...)
+	}
+	return out
 }
 
 func (g *Gateway) routeHandler(r route) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return g.invoke(ctx, r, request)
+		return g.invoke(ctx, r, request.Params.Arguments, request.Params.Meta)
 	}
 }
 
-func (g *Gateway) invoke(ctx context.Context, r route, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+// invoke runs a tool on its server and records the call.
+func (g *Gateway) invoke(ctx context.Context, r route, args any, meta *mcp.Meta) (*mcp.CallToolResult, error) {
 	started := time.Now()
-	up := r.upstream
-	up.mu.Lock()
-	if up.client == nil {
-		if err := g.open(up); err != nil {
-			up.mu.Unlock()
-			g.record(r, "error", err.Error(), started, 0, 0)
-			return nil, err
-		}
+	if RemoteFromContext(ctx) && r.localOnly {
+		why := "server " + r.server + " is only available on this computer"
+		g.record(r, "denied", why, started, 0, 0, CallerFromContext(ctx))
+		return nil, errors.New(why)
 	}
-	up.inFlight++
-	up.lastUsed = time.Now()
-	upstreamClient := up.client
-	up.mu.Unlock()
-	request.Params.Name = r.tool
-	requestBytes, _ := json.Marshal(request)
-	result, err := upstreamClient.CallTool(ctx, request)
-	up.mu.Lock()
-	up.inFlight--
-	up.mu.Unlock()
+	callCtx, cancel := context.WithTimeout(ctx, g.callTimeout)
+	defer cancel()
+	notify := g.relay(callCtx)
+	result, err := r.upstream.call(callCtx, r.tool, args, meta, notify)
 	status := "ok"
 	errText := ""
 	if err != nil {
 		status = "error"
 		errText = err.Error()
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 			status = "timeout"
 		}
 	}
-	var responseBytes int64
-	if result != nil {
-		raw, _ := json.Marshal(result)
-		responseBytes = int64(len(raw))
+	var requestBytes, responseBytes int64
+	if raw, err := json.Marshal(map[string]any{"name": r.tool, "arguments": args}); err == nil {
+		requestBytes = int64(len(raw))
 	}
-	g.record(r, status, errText, started, int64(len(requestBytes)), responseBytes)
+	if result != nil {
+		if raw, err := json.Marshal(result); err == nil {
+			responseBytes = int64(len(raw))
+		}
+	}
+	g.record(r, status, errText, started, requestBytes, responseBytes, CallerFromContext(ctx))
+	if err != nil {
+		// The client should know which server and tool failed, without
+		// having to read the namespaced tool name.
+		err = fmt.Errorf("the MCP server %s couldn't run %s: %w", r.server, r.tool, err)
+	}
 	return result, err
 }
 
-func (g *Gateway) record(r route, status, errText string, started time.Time, requestBytes, responseBytes int64) {
+// relay passes on what a server says while a call runs: its progress and its
+// log lines reach the client that asked for them.
+func (g *Gateway) relay(ctx context.Context) func(mcp.JSONRPCNotification) {
+	return func(notification mcp.JSONRPCNotification) {
+		switch notification.Method {
+		case "notifications/progress", "notifications/message":
+		default:
+			return
+		}
+		params := map[string]any{}
+		for key, value := range notification.Params.AdditionalFields {
+			params[key] = value
+		}
+		if len(notification.Params.Meta) > 0 {
+			params["_meta"] = notification.Params.Meta
+		}
+		if notification.Method == "notifications/message" && !g.wantsLog(ctx, params) {
+			return
+		}
+		g.mcp.SendNotificationToClient(ctx, notification.Method, params)
+	}
+}
+
+// wantsLog says whether the client that made the call asked for a log line
+// of this level. A client that never set a level gets the lines as before.
+func (g *Gateway) wantsLog(ctx context.Context, params map[string]any) bool {
+	session := server.ClientSessionFromContext(ctx)
+	if session == nil {
+		return false
+	}
+	g.mu.RLock()
+	minimum, set := g.levels[session.SessionID()]
+	g.mu.RUnlock()
+	if !set {
+		return true
+	}
+	level, _ := params["level"].(string)
+	return mcp.LoggingLevel(level).ShouldSendTo(minimum)
+}
+
+func (g *Gateway) record(r route, status, errText string, started time.Time, requestBytes, responseBytes int64, caller string) {
 	call := &store.Call{
 		Profile:       g.profile,
-		Server:        r.upstream.server.Name,
+		Caller:        caller,
+		Server:        r.server,
 		Tool:          r.tool,
 		Method:        "tools/call",
 		Status:        status,
@@ -602,33 +1082,21 @@ func (g *Gateway) record(r route, status, errText string, started time.Time, req
 	}
 }
 
-func (g *Gateway) reapLoop() {
-	ticker := time.NewTicker(reapEvery)
+// refreshLoop looks at the registry now and then, so a server that was
+// added, edited or removed is served without a restart.
+func (g *Gateway) refreshLoop() {
+	if g.refresh <= 0 {
+		return
+	}
+	ticker := time.NewTicker(g.refresh)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			g.reapIdle(time.Now())
+			g.sync(context.Background())
 		case <-g.stop:
 			return
 		}
-	}
-}
-
-func (g *Gateway) reapIdle(now time.Time) {
-	for _, up := range g.upstreams {
-		up.mu.Lock()
-		idle := time.Duration(up.server.IdleSeconds) * time.Second
-		if idle <= 0 {
-			idle = 10 * time.Minute
-		}
-		if up.client != nil && up.inFlight == 0 && !up.lastUsed.IsZero() && now.Sub(up.lastUsed) > idle {
-			if err := up.client.Close(); err != nil {
-				log.Printf("idle close %s: %v", up.server.Name, err)
-			}
-			up.client = nil
-		}
-		up.mu.Unlock()
 	}
 }
 
@@ -669,9 +1137,17 @@ type Endpoints struct {
 
 // Status describes the gateway.
 func (g *Gateway) Status() Status {
+	g.mu.RLock()
+	upstreams := make(map[string]*upstream, len(g.upstreams))
+	for name, up := range g.upstreams {
+		upstreams[name] = up
+	}
+	tools := len(g.routes)
+	search := g.search
+	g.mu.RUnlock()
 	running := 0
 	names := map[string]bool{}
-	for name, up := range g.upstreams {
+	for name, up := range upstreams {
 		names[name] = true
 		up.mu.Lock()
 		if up.client != nil {
@@ -690,8 +1166,8 @@ func (g *Gateway) Status() Status {
 		Version:    Version,
 		Servers:    len(names),
 		Running:    running,
-		Tools:      len(g.routes),
-		ToolSearch: g.search,
+		Tools:      tools,
+		ToolSearch: search,
 		Errors:     g.Errors(),
 		Endpoints: Endpoints{
 			Streamable: base + "/mcp/" + g.profile,
@@ -700,18 +1176,28 @@ func (g *Gateway) Status() Status {
 	}
 }
 
-// Close ends every upstream and stops the reaper.
+// Close ends every upstream of this profile and stops the loops. A server
+// another profile has keeps running.
 func (g *Gateway) Close() {
-	g.closeOnce.Do(func() { close(g.stop) })
-	for _, up := range g.upstreams {
-		up.mu.Lock()
-		if up.client != nil {
-			if err := up.client.Close(); err != nil {
-				log.Printf("close %s: %v", up.server.Name, err)
-			}
-			up.client = nil
-		}
-		up.mu.Unlock()
+	g.closeOnce.Do(func() {
+		close(g.stop)
+		g.mu.Lock()
+		g.closed = true
+		g.mu.Unlock()
+		// A sync that started just before the stop must finish before the
+		// servers it holds are released.
+		g.syncWg.Wait()
+	})
+	g.mu.Lock()
+	servers := make([]*store.Server, 0, len(g.servers))
+	for _, cfg := range g.servers {
+		servers = append(servers, cfg)
+	}
+	g.servers = map[string]*store.Server{}
+	g.upstreams = map[string]*upstream{}
+	g.mu.Unlock()
+	for _, cfg := range servers {
+		g.pool.release(cfg)
 	}
 }
 
@@ -730,61 +1216,8 @@ func (g *Gateway) Handler() http.Handler {
 	return mux
 }
 
-// stdioCommand is the local command or its docker sandbox wrapper.
-func stdioCommand(cfg *store.Server, env map[string]string) (string, []string) {
-	if cfg.Executor != "docker" {
-		return cfg.Command, cfg.Args
-	}
-	args := []string{"run", "--rm", "-i", "--init"}
-	network := cfg.Network
-	if network == "" {
-		network = "bridge"
-	}
-	args = append(args, "--network", network)
-	for _, volume := range cfg.Volumes {
-		args = append(args, "--volume", volume)
-	}
-	keys := make([]string, 0, len(env))
-	for key := range env {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		args = append(args, "--env", key)
-	}
-	args = append(args, cfg.Image)
-	if cfg.Command != "" {
-		args = append(args, cfg.Command)
-		args = append(args, cfg.Args...)
-	}
-	return "docker", args
-}
-
-func mergeEnv(base []string, extra map[string]string) []string {
-	if len(extra) == 0 {
-		return base
-	}
-	values := make(map[string]string, len(base)+len(extra))
-	order := make([]string, 0, len(base)+len(extra))
-	for _, entry := range base {
-		key, value, ok := strings.Cut(entry, "=")
-		if !ok {
-			continue
-		}
-		if _, exists := values[key]; !exists {
-			order = append(order, key)
-		}
-		values[key] = value
-	}
-	for key, value := range extra {
-		if _, exists := values[key]; !exists {
-			order = append(order, key)
-		}
-		values[key] = value
-	}
-	out := make([]string, 0, len(order))
-	for _, key := range order {
-		out = append(out, key+"="+values[key])
-	}
-	return out
+// reapIdle ends the connections nobody called for a while. A server that is
+// needed again is started on the next call.
+func (g *Gateway) reapIdle(now time.Time) {
+	g.pool.reapIdle(now)
 }

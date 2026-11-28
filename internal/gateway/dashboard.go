@@ -118,21 +118,22 @@ table{width:100%;border-collapse:collapse;font-size:12.5px}th,td{text-align:left
 <div class="cards" id="cards"></div>
 <section><h2 id="perhour"></h2><div class="bars" id="bars"></div></section>
 <section><h2 id="top"></h2><table id="tools"></table></section>
+<section><h2 id="callers"></h2><table id="callersTable"></table></section>
 <section><h2 id="recent"></h2><table id="calls"></table></section>
 <script>
 const zh = (navigator.language || 'en').toLowerCase().startsWith('zh');
 const L = zh ? {
   title: 'MyMCP 用量', subtitle: '本地 MCP 调用', calls: '调用次数', errors: '错误', p95: 'P95 延迟', avg: '平均延迟',
   servers: '服务器', tools: '工具', perHour: '每小时调用', top: '热门工具', recent: '最近调用',
-  noCalls: '还没有调用记录', nothing: '暂无数据', time: '时间', server: '服务器', tool: '工具',
+  noCalls: '还没有调用记录', nothing: '暂无数据', time: '时间', server: '服务器', tool: '工具', callers: '调用方',
   status: '状态', latency: '延迟', callsShort: '调用', avgShort: '平均'
 } : {
   title: 'MyMCP usage', subtitle: 'Local MCP calls', calls: 'Calls', errors: 'Errors', p95: 'P95 latency', avg: 'Avg latency',
   servers: 'Servers', tools: 'Tools', perHour: 'Calls per hour', top: 'Top tools', recent: 'Recent calls',
-  noCalls: 'No calls yet', nothing: 'Nothing yet', time: 'Time', server: 'Server', tool: 'Tool',
+  noCalls: 'No calls yet', nothing: 'Nothing yet', time: 'Time', server: 'Server', tool: 'Tool', callers: 'Callers',
   status: 'Status', latency: 'Latency', callsShort: 'Calls', avgShort: 'Avg'
 };
-for (const [id, key] of [['title','title'],['subtitle','subtitle'],['perhour','perHour'],['top','top'],['recent','recent']]) {
+for (const [id, key] of [['title','title'],['subtitle','subtitle'],['perhour','perHour'],['top','top'],['recent','recent'],['callers','callers']]) {
   document.getElementById(id).textContent = L[key];
 }
 document.title = L.title;
@@ -164,6 +165,8 @@ async function load(){
     bars(await json('/api/usage/series?since='+encodeURIComponent(since)));
     table('#tools', s.top || [], rows => '<tr><th>'+L.server+'</th><th>'+L.tool+'</th><th>'+L.callsShort+'</th><th>'+L.avgShort+' ms</th><th>'+L.status+'</th></tr>' +
       rows.map(r => '<tr><td>'+esc(r.server)+'</td><td><code>'+esc(r.tool)+'</code></td><td>'+r.calls+'</td><td>'+Math.round(r.avgMs)+'</td><td>'+esc(r.status)+'</td></tr>').join(''));
+    table('#callersTable', s.callers || [], rows => '<tr><th>'+L.callers+'</th><th>'+L.callsShort+'</th><th>'+L.errors+'</th><th>'+L.avgShort+' ms</th></tr>' +
+      rows.map(r => '<tr><td><code>'+esc(r.caller)+'</code></td><td>'+r.calls+'</td><td>'+r.errors+'</td><td>'+Math.round(r.avgMs)+'</td></tr>').join(''));
     table('#calls', await json('/api/usage/calls?limit=50&since='+since), rows => '<tr><th>'+L.time+'</th><th>'+L.server+'</th><th>'+L.tool+'</th><th>'+L.status+'</th><th>ms</th></tr>' +
       rows.map(r => '<tr><td>'+esc(new Date(r.time).toLocaleTimeString())+'</td><td>'+esc(r.server)+'</td><td><code>'+esc(r.tool)+'</code></td><td class="'+(r.status==='ok'?'':'err')+'">'+esc(r.status)+'</td><td>'+r.latencyMs+'</td></tr>').join(''));
   } catch(e) { document.querySelector('#cards').innerHTML = '<div class="card err">'+esc(e.message)+'</div>'; }

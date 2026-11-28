@@ -6,16 +6,20 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/tk103331/mymcp/internal/secrets"
 	"github.com/tk103331/mymcp/internal/store"
 )
 
-// Manager serves every profile of one MyMCP data directory.
+// Manager serves every profile of one MyMCP data directory. The profiles
+// share one pool of server connections, so a server that several profiles
+// have runs once.
 type Manager struct {
 	store    *store.DB
 	secrets  *secrets.Store
+	pool     *Pool
 	baseURL  string
 	gateways map[string]*Gateway
 	mux      *http.ServeMux
@@ -26,6 +30,10 @@ type ManagerOptions struct {
 	BaseURL             string
 	ToolSearch          bool
 	ToolSearchThreshold int
+	// CallTimeout is how long one tool call may take.
+	CallTimeout time.Duration
+	// RefreshInterval is how often the gateways look at the registry.
+	RefreshInterval time.Duration
 }
 
 // NewManager builds the gateways of every profile.
@@ -40,14 +48,16 @@ func NewManager(ctx context.Context, db *store.DB, secretStore *secrets.Store, o
 	m := &Manager{
 		store:    db,
 		secrets:  secretStore,
+		pool:     NewPool(secretStore),
 		baseURL:  opts.BaseURL,
 		gateways: map[string]*Gateway{},
 		mux:      http.NewServeMux(),
 	}
 	for _, profile := range profiles {
 		g, err := New(Options{
-			Profile: profile.Name, Store: db, Secrets: secretStore, BaseURL: opts.BaseURL,
+			Profile: profile.Name, Store: db, Secrets: secretStore, Pool: m.pool, BaseURL: opts.BaseURL,
 			ToolSearch: opts.ToolSearch, ToolSearchThreshold: opts.ToolSearchThreshold,
+			CallTimeout: opts.CallTimeout, RefreshInterval: opts.RefreshInterval,
 		})
 		if err != nil {
 			m.Close()
@@ -121,6 +131,7 @@ func (m *Manager) Close() {
 		log.Printf("closing profile %s", name)
 		g.Close()
 	}
+	m.pool.Close()
 }
 
 func (m *Manager) health(w http.ResponseWriter, r *http.Request) {
