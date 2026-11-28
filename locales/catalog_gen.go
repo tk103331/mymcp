@@ -1836,6 +1836,16 @@ func (msgs Messages) UsageLatency() string {
 	return Catalog.Format(msgs.locale, "usageLatency", nil)
 }
 
+// UsageCaller says "Caller"
+// in the language the app shows.
+func UsageCaller() string { return In(i18n.Locale()).UsageCaller() }
+
+// UsageCaller says "Caller"
+// in the language of msgs.
+func (msgs Messages) UsageCaller() string {
+	return Catalog.Format(msgs.locale, "usageCaller", nil)
+}
+
 // UsageCallsShort says "Calls"
 // in the language the app shows.
 func UsageCallsShort() string { return In(i18n.Locale()).UsageCallsShort() }
@@ -2276,6 +2286,16 @@ func (msgs Messages) GatewayRestartHint() string {
 	return Catalog.Format(msgs.locale, "gatewayRestartHint", nil)
 }
 
+// GatewayAutoApply says "The gateway applies registry changes on its own."
+// in the language the app shows.
+func GatewayAutoApply() string { return In(i18n.Locale()).GatewayAutoApply() }
+
+// GatewayAutoApply says "The gateway applies registry changes on its own."
+// in the language of msgs.
+func (msgs Messages) GatewayAutoApply() string {
+	return Catalog.Format(msgs.locale, "gatewayAutoApply", nil)
+}
+
 // GatewayServerAdded says "Server added"
 // in the language the app shows.
 func GatewayServerAdded() string { return In(i18n.Locale()).GatewayServerAdded() }
@@ -2546,6 +2566,66 @@ func GatewayVolumes() string { return In(i18n.Locale()).GatewayVolumes() }
 // in the language of msgs.
 func (msgs Messages) GatewayVolumes() string {
 	return Catalog.Format(msgs.locale, "gatewayVolumes", nil)
+}
+
+// GatewayDisabledTools says "Disabled tools"
+// in the language the app shows.
+func GatewayDisabledTools() string { return In(i18n.Locale()).GatewayDisabledTools() }
+
+// GatewayDisabledTools says "Disabled tools"
+// in the language of msgs.
+func (msgs Messages) GatewayDisabledTools() string {
+	return Catalog.Format(msgs.locale, "gatewayDisabledTools", nil)
+}
+
+// GatewayDisabledToolsHint says "One tool name per line; the gateway will not list or call them."
+// in the language the app shows.
+func GatewayDisabledToolsHint() string { return In(i18n.Locale()).GatewayDisabledToolsHint() }
+
+// GatewayDisabledToolsHint says "One tool name per line; the gateway will not list or call them."
+// in the language of msgs.
+func (msgs Messages) GatewayDisabledToolsHint() string {
+	return Catalog.Format(msgs.locale, "gatewayDisabledToolsHint", nil)
+}
+
+// GatewayLocalOnly says "Local only"
+// in the language the app shows.
+func GatewayLocalOnly() string { return In(i18n.Locale()).GatewayLocalOnly() }
+
+// GatewayLocalOnly says "Local only"
+// in the language of msgs.
+func (msgs Messages) GatewayLocalOnly() string {
+	return Catalog.Format(msgs.locale, "gatewayLocalOnly", nil)
+}
+
+// GatewayLocalOnlyHint says "Hidden from callers that are not on this computer."
+// in the language the app shows.
+func GatewayLocalOnlyHint() string { return In(i18n.Locale()).GatewayLocalOnlyHint() }
+
+// GatewayLocalOnlyHint says "Hidden from callers that are not on this computer."
+// in the language of msgs.
+func (msgs Messages) GatewayLocalOnlyHint() string {
+	return Catalog.Format(msgs.locale, "gatewayLocalOnlyHint", nil)
+}
+
+// GatewayKeepAlive says "Keep running"
+// in the language the app shows.
+func GatewayKeepAlive() string { return In(i18n.Locale()).GatewayKeepAlive() }
+
+// GatewayKeepAlive says "Keep running"
+// in the language of msgs.
+func (msgs Messages) GatewayKeepAlive() string {
+	return Catalog.Format(msgs.locale, "gatewayKeepAlive", nil)
+}
+
+// GatewayKeepAliveHint says "Never stop this server when idle."
+// in the language the app shows.
+func GatewayKeepAliveHint() string { return In(i18n.Locale()).GatewayKeepAliveHint() }
+
+// GatewayKeepAliveHint says "Never stop this server when idle."
+// in the language of msgs.
+func (msgs Messages) GatewayKeepAliveHint() string {
+	return Catalog.Format(msgs.locale, "gatewayKeepAliveHint", nil)
 }
 
 // GatewayServerUpdated says "Server updated"

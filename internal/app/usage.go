@@ -130,6 +130,7 @@ func (a *app) usagePage(c *ui.Context, t *ui.Theme, msgs locales.Messages) {
 				rows := a.usageCalls
 				columns := []ui.TableColumn{
 					{Title: msgs.UsageTime(), Width: 90},
+					{Title: msgs.UsageCaller(), Width: 110},
 					{Title: msgs.UsageServer()},
 					{Title: msgs.UsageTool()},
 					{Title: msgs.UsageStatus(), Width: 90},
@@ -141,16 +142,18 @@ func (a *app) usagePage(c *ui.Context, t *ui.Theme, msgs locales.Messages) {
 					case 0:
 						ui.Text(c, call.Time.Format("15:04:05")).FontSize(11.5).TextColor(t.TextMuted)
 					case 1:
-						ui.Text(c, call.Server).FontSize(12).SingleLine()
+						ui.Text(c, call.Caller).FontSize(11.5).TextColor(t.TextMuted).SingleLine()
 					case 2:
-						ui.Text(c, call.Tool).FontSize(12).SingleLine()
+						ui.Text(c, call.Server).FontSize(12).SingleLine()
 					case 3:
+						ui.Text(c, call.Tool).FontSize(12).SingleLine()
+					case 4:
 						color := t.Success
 						if call.Status != "ok" {
 							color = t.Danger
 						}
 						ui.Text(c, call.Status).FontSize(11).TextColor(color)
-					case 4:
+					case 5:
 						ui.Textf(c, "%d ms", call.LatencyMS).FontSize(11.5).TextColor(t.TextMuted)
 					}
 				})

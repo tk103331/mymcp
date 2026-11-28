@@ -92,6 +92,7 @@ func (a *app) startGateway(msgs locales.Messages) {
 		}
 		manager, err := gateway.NewManager(context.Background(), a.usage, secretStore, gateway.ManagerOptions{
 			BaseURL: "http://" + addr, ToolSearch: true, ToolSearchThreshold: 10,
+			CallTimeout: 50 * time.Second, RefreshInterval: 5 * time.Second,
 		})
 		if err != nil {
 			a.finishGatewayStart(err)
@@ -519,6 +520,9 @@ func (a *app) openAddServerDialog(c *ui.Context, msgs locales.Messages) {
 	a.gwClientSecret, a.gwOAuthRedirect, a.gwScopesText, a.gwPKCE = "", "", "", true
 	a.gwOAuthBusy, a.gwOAuthNotice, a.gwOAuthError = false, "", ""
 	a.gwExecutor, a.gwImage, a.gwNetwork, a.gwVolumesText = "local", "", "", ""
+	a.gwDisabledTools = ""
+	a.gwLocalOnly = false
+	a.gwKeepAlive = false
 	a.gwError = ""
 	a.loadGateway()
 }
@@ -547,6 +551,9 @@ func (a *app) openEditServerDialog(server *store.Server, c *ui.Context) {
 		a.gwExecutor = "local"
 	}
 	a.gwVolumesText = strings.Join(server.Volumes, "\n")
+	a.gwDisabledTools = strings.Join(server.DisabledTools, "\n")
+	a.gwLocalOnly = server.LocalOnly
+	a.gwKeepAlive = server.KeepAlive
 	a.gwError = ""
 }
 
@@ -636,6 +643,9 @@ func (a *app) saveServer(c *ui.Context, msgs locales.Messages) {
 	server.Name, server.Transport, server.Executor = name, transport, a.gwExecutor
 	server.Image, server.Network = a.gwImage, a.gwNetwork
 	server.Volumes = splitLines(a.gwVolumesText)
+	server.DisabledTools = splitLines(a.gwDisabledTools)
+	server.LocalOnly = a.gwLocalOnly
+	server.KeepAlive = a.gwKeepAlive
 	env, err := linesMap(a.gwEnvText)
 	if err != nil {
 		a.gwError = msgs.GatewayEnvironment() + ": " + err.Error()
@@ -934,6 +944,17 @@ func (a *app) addServerDialog(c *ui.Context, t *ui.Theme, msgs locales.Messages)
 				} else {
 					ui.Field(c, msgs.GatewayURL(), func() { ui.TextInput(c, &a.gwURL) })
 				}
+				ui.Field(c, msgs.GatewayDisabledTools(), func() {
+					ui.TextArea(c, &a.gwDisabledTools).Height(60).Placeholder(msgs.GatewayDisabledToolsHint())
+				}).Description(msgs.GatewayDisabledToolsHint())
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Switch(c, &a.gwLocalOnly).Label(msgs.GatewayLocalOnly())
+					ui.Text(c, msgs.GatewayLocalOnlyHint()).FontSize(10.5).TextColor(t.TextMuted)
+				})
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Switch(c, &a.gwKeepAlive).Label(msgs.GatewayKeepAlive())
+					ui.Text(c, msgs.GatewayKeepAliveHint()).FontSize(10.5).TextColor(t.TextMuted)
+				})
 				if a.gwEditing == "" {
 					profiles := make([]string, 0, len(a.gwProfiles))
 					for _, profile := range a.gwProfiles {
