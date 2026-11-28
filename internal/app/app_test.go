@@ -194,6 +194,9 @@ func TestUsagePage(t *testing.T) {
 	if !tt.HasText("Usage") || !tt.HasText("echo") {
 		t.Fatalf("usage page = %q", tt.Texts())
 	}
+	if !tt.HasText("Calls over time") {
+		t.Fatalf("usage page is missing the trend chart: %q", tt.Texts())
+	}
 }
 
 func TestChineseInterface(t *testing.T) {

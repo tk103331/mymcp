@@ -21,6 +21,12 @@ func (a *app) loadDebug() {
 			a.gwProfiles = profiles
 		}
 	}
+	// Fresh state decides the tool-search hint.
+	if a.gwRunning && a.gwManager != nil {
+		a.gwStatus = a.gwManager.Statuses()
+	} else {
+		a.gwStatus = nil
+	}
 	profiles := make([]string, 0, len(a.gwProfiles))
 	for _, profile := range a.gwProfiles {
 		profiles = append(profiles, profile.Name)
@@ -112,12 +118,129 @@ func (a *app) debugTool() (gateway.ToolInfo, bool) {
 	return gateway.ToolInfo{}, false
 }
 
-func (a *app) selectDebugTool(name string) {
-	a.debugSelected = name
-	a.debugArgs = "{}"
+func (a *app) selectDebugTool(tool gateway.ToolInfo) {
+	a.debugSelected = tool.Name
+	a.debugArgs = schemaSkeleton(tool.InputSchema)
 	a.debugResult = ""
 	a.debugError = ""
 	a.debugLatency = 0
+}
+
+// schemaSkeleton turns a tool's input schema into a starting point for the
+// arguments editor: every property gets a typed placeholder, defaults and
+// enum values kept, nested objects and array items expanded.
+func schemaSkeleton(raw json.RawMessage) string {
+	var schema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &schema) != nil || len(schema.Properties) == 0 {
+		return "{}"
+	}
+	out, err := json.MarshalIndent(skeletonObject(schema.Properties, 0), "", "  ")
+	if err != nil {
+		return "{}"
+	}
+	return string(out)
+}
+
+// skeletonObject maps every property to its placeholder value.
+func skeletonObject(properties map[string]json.RawMessage, depth int) map[string]any {
+	out := make(map[string]any, len(properties))
+	for name, property := range properties {
+		out[name] = skeletonValue(property, depth)
+	}
+	return out
+}
+
+// skeletonValue is the placeholder for one schema property.
+func skeletonValue(property json.RawMessage, depth int) any {
+	var schema struct {
+		Type       any                        `json:"type"`
+		Default    json.RawMessage            `json:"default"`
+		Enum       []json.RawMessage          `json:"enum"`
+		Properties map[string]json.RawMessage `json:"properties"`
+		Items      json.RawMessage            `json:"items"`
+	}
+	if json.Unmarshal(property, &schema) != nil {
+		return ""
+	}
+	if len(schema.Default) > 0 {
+		var value any
+		if json.Unmarshal(schema.Default, &value) == nil {
+			return value
+		}
+	}
+	if len(schema.Enum) > 0 {
+		var value any
+		if json.Unmarshal(schema.Enum[0], &value) == nil {
+			return value
+		}
+	}
+	kind := schemaKind(schema.Type)
+	if depth >= 4 {
+		return placeholderOf(kind)
+	}
+	switch kind {
+	case "object":
+		if len(schema.Properties) > 0 {
+			return skeletonObject(schema.Properties, depth+1)
+		}
+		return map[string]any{}
+	case "array":
+		if len(schema.Items) > 0 {
+			if item := skeletonValue(schema.Items, depth+1); !isEmptyPlaceholder(item) {
+				return []any{item}
+			}
+		}
+		return []any{}
+	}
+	return placeholderOf(kind)
+}
+
+// schemaKind picks a property's first usable type.
+func schemaKind(value any) string {
+	switch typed := value.(type) {
+	case string:
+		if typed != "" && typed != "null" {
+			return typed
+		}
+	case []any:
+		for _, entry := range typed {
+			if kind, ok := entry.(string); ok && kind != "" && kind != "null" {
+				return kind
+			}
+		}
+	}
+	return "string"
+}
+
+// placeholderOf is the empty value of a schema type.
+func placeholderOf(kind string) any {
+	switch kind {
+	case "integer", "number":
+		return 0
+	case "boolean":
+		return false
+	case "object":
+		return map[string]any{}
+	case "array":
+		return []any{}
+	}
+	return ""
+}
+
+// isEmptyPlaceholder says whether a placeholder carries nothing worth
+// showing inside an array.
+func isEmptyPlaceholder(value any) bool {
+	switch typed := value.(type) {
+	case map[string]any:
+		return len(typed) == 0
+	case []any:
+		return len(typed) == 0
+	case string:
+		return typed == ""
+	}
+	return value == nil || value == 0 || value == false
 }
 
 func (a *app) callDebugTool(msgs locales.Messages) {
@@ -244,6 +367,10 @@ func (a *app) debugPage(c *ui.Context, t *ui.Theme, msgs locales.Messages) {
 				})
 				ui.SearchField(c, &a.debugQuery).Placeholder(msgs.DebugSearchTools()).
 					Label(msgs.DebugSearchTools())
+				if status, ok := a.gwStatus[a.debugProfile]; ok && status.ToolSearch {
+					// Clients of this profile only see the two search tools.
+					ui.Text(c, msgs.DebugToolSearchHint()).FontSize(10.5).TextColor(t.Accent)
+				}
 				if len(tools) == 0 {
 					ui.Text(c, msgs.DebugNoTools()).FontSize(12).TextColor(t.TextMuted)
 					return
@@ -272,7 +399,7 @@ func (a *app) debugPage(c *ui.Context, t *ui.Theme, msgs locales.Messages) {
 									})
 								})
 								if row.Clicked() {
-									a.selectDebugTool(tool.Name)
+									a.selectDebugTool(tool)
 								}
 							}
 						}
@@ -318,6 +445,9 @@ func (a *app) debugPage(c *ui.Context, t *ui.Theme, msgs locales.Messages) {
 							}
 							if ui.PrimaryButton(c, label).Disabled(a.debugBusy).Clicked() {
 								a.callDebugTool(msgs)
+							}
+							if ui.Button(c, msgs.DebugResetArgs()).FontSize(11).Padding(3, 8).Clicked() {
+								a.debugArgs = schemaSkeleton(tool.InputSchema)
 							}
 							if a.debugLatency > 0 {
 								ui.Textf(c, "%s: %d ms", msgs.DebugLatency(), a.debugLatency).

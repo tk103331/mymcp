@@ -3,9 +3,12 @@ package app
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/chart"
+	"github.com/tk103331/mymcp/internal/store"
 	"github.com/tk103331/mymcp/locales"
 )
 
@@ -26,7 +29,12 @@ func (a *app) loadUsage() {
 		a.usageError = err.Error()
 		return
 	}
-	a.usageSummary, a.usageCalls, a.usageError = summary, calls, ""
+	series, err := a.usage.UsageSeries(ctx, since)
+	if err != nil {
+		a.usageError = err.Error()
+		return
+	}
+	a.usageSummary, a.usageCalls, a.usageSeries, a.usageError = summary, calls, series, ""
 }
 
 func (a *app) usagePage(c *ui.Context, t *ui.Theme, msgs locales.Messages) {
@@ -84,6 +92,52 @@ func (a *app) usagePage(c *ui.Context, t *ui.Theme, msgs locales.Messages) {
 				a.usageCard(c, t, msgs.UsageTools(), fmt.Sprint(summary.Tools))
 			})
 
+			if len(a.usageSeries) > 0 && summary.Calls > 0 {
+				card := ui.Column(c).Padding(18).Gap(10).Radius(14).Background(t.Surface).Border(1, t.Border)
+				card.Children(func() {
+					ui.Text(c, msgs.UsageTrend()).FontSize(14).Bold()
+					bars := usageBars(a.usageSeries, a.usageSince)
+					maxCalls := int64(1)
+					for _, bar := range bars {
+						if bar.calls > maxCalls {
+							maxCalls = bar.calls
+						}
+					}
+					y := chart.NewLinear(0, float64(maxCalls)).Nice(4)
+					// Label at most every so many bars, so the axis
+					// stays readable on a month of days.
+					labels := make([]string, len(bars))
+					step := (len(bars) + 7) / 8
+					for i, bar := range bars {
+						if i%step == 0 {
+							labels[i] = bar.label
+						}
+					}
+					x := chart.NewBand(labels...).Padding(0.25, 0)
+					chart.Plot(c, chart.Axes{Left: y.Ticks(4), Bottom: x.Ticks()}, func(area ui.Element) {
+						for i, bar := range bars {
+							chart.Rect(c, x.Band(i), y.Span(0, float64(bar.calls))).
+								Background(t.Accent).Radius(3)
+							if bar.errors > 0 {
+								// The red cap of a bar is its errors.
+								chart.Rect(c, x.Band(i), y.Span(float64(bar.calls-bar.errors), float64(bar.calls))).
+									Background(t.Danger).Radius(3)
+							}
+						}
+					}).Height(170).Gap(8)
+					ui.Row(c).Gap(14).AlignItems(ui.Center).Children(func() {
+						ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+							ui.Box(c).Size(8, 8).Radius(2).Background(t.Accent)
+							ui.Text(c, msgs.UsageCalls()).FontSize(10.5).TextColor(t.TextMuted)
+						})
+						ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+							ui.Box(c).Size(8, 8).Radius(2).Background(t.Danger)
+							ui.Text(c, msgs.UsageErrors()).FontSize(10.5).TextColor(t.TextMuted)
+						})
+					})
+				})
+			}
+
 			card := ui.Column(c).Padding(18).Gap(10).Radius(14).Background(t.Surface).Border(1, t.Border)
 			card.Children(func() {
 				ui.Text(c, msgs.UsageTopTools()).FontSize(14).Bold()
@@ -116,6 +170,35 @@ func (a *app) usagePage(c *ui.Context, t *ui.Theme, msgs locales.Messages) {
 							color = t.Danger
 						}
 						ui.Text(c, stat.Status).FontSize(11).TextColor(color)
+					}
+				})
+			})
+
+			callersCard := ui.Column(c).Padding(18).Gap(10).Radius(14).Background(t.Surface).Border(1, t.Border)
+			callersCard.Children(func() {
+				ui.Text(c, msgs.UsageCallers()).FontSize(14).Bold()
+				if len(summary.Callers) == 0 {
+					ui.Text(c, msgs.UsageNoCalls()).FontSize(12).TextColor(t.TextMuted).Padding(4, 0)
+					return
+				}
+				rows := summary.Callers
+				columns := []ui.TableColumn{
+					{Title: msgs.UsageCaller()},
+					{Title: msgs.UsageCallsShort(), Width: 90, Align: ui.End},
+					{Title: msgs.UsageErrors(), Width: 90, Align: ui.End},
+					{Title: msgs.UsageAvgShort(), Width: 110, Align: ui.End},
+				}
+				ui.Table(c, nil, columns, len(rows), func(row, col int) {
+					stat := rows[row]
+					switch col {
+					case 0:
+						ui.Text(c, stat.Caller).FontSize(12).Bold().SingleLine()
+					case 1:
+						ui.Textf(c, "%d", stat.Calls).FontSize(12)
+					case 2:
+						ui.Textf(c, "%d", stat.Errors).FontSize(12)
+					case 3:
+						ui.Textf(c, "%.0f ms", stat.AvgMS).FontSize(12)
 					}
 				})
 			})
@@ -193,4 +276,53 @@ func (a *app) usageRangeMenu(c *ui.Context, t *ui.Theme, msgs locales.Messages) 
 			}
 		}
 	}).Height(30).Padding(0, 12).Radius(8).Border(1, t.Border).FontSize(12)
+}
+
+// usageBar is one bar of the usage trend chart.
+type usageBar struct {
+	label  string
+	calls  int64
+	errors int64
+}
+
+// usageBars re-buckets the hourly series into the bars of the trend chart,
+// filling the gaps so quiet hours and days show as zero rather than
+// disappearing: hours for the last day, days for longer ranges.
+func usageBars(points []*store.UsagePoint, since time.Duration) []usageBar {
+	byBucket := make(map[string]*store.UsagePoint, len(points))
+	for _, point := range points {
+		byBucket[point.Bucket] = point
+	}
+	if since <= 24*time.Hour {
+		now := time.Now()
+		hour := now.Truncate(time.Hour)
+		bars := []usageBar{}
+		for at := hour.Add(-(since - time.Hour)); !at.After(hour); at = at.Add(time.Hour) {
+			bar := usageBar{label: at.Format("15:00")}
+			if point := byBucket[at.Format("2006-01-02T15:00")]; point != nil {
+				bar.calls, bar.errors = point.Calls, point.Errors
+			}
+			bars = append(bars, bar)
+		}
+		return bars
+	}
+	// Longer ranges sum the hours of each day.
+	byDay := make(map[string]usageBar)
+	for _, point := range points {
+		day := strings.SplitN(point.Bucket, "T", 2)[0]
+		bar := byDay[day]
+		bar.calls += point.Calls
+		bar.errors += point.Errors
+		byDay[day] = bar
+	}
+	bars := []usageBar{}
+	today := time.Now()
+	days := int(since / (24 * time.Hour))
+	for i := days; i >= 0; i-- {
+		at := today.AddDate(0, 0, -i)
+		bar := byDay[at.Format("2006-01-02")]
+		bar.label = at.Format("01-02")
+		bars = append(bars, bar)
+	}
+	return bars
 }
