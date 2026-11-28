@@ -81,6 +81,23 @@ func AccessToken(ctx context.Context, cfg *store.OAuthConfig, server string, sec
 	return next.AccessToken, nil
 }
 
+// Refresh forces a new access token, even when the one in the vault is still
+// valid. A server that answered 401 says its token is no longer good.
+func Refresh(ctx context.Context, cfg *store.OAuthConfig, server string, secretStore *secrets.Store, client *http.Client) (string, error) {
+	token, err := Load(secretStore, server)
+	if err != nil {
+		return "", fmt.Errorf("oauth: %w (run `mymcp oauth login %s`)", err, server)
+	}
+	if token.RefreshToken == "" {
+		return "", fmt.Errorf("oauth: token for %s has no refresh token; run `mymcp oauth login %s`", server, server)
+	}
+	next, err := refresh(ctx, cfg, server, secretStore, client, token.RefreshToken)
+	if err != nil {
+		return "", err
+	}
+	return next.AccessToken, nil
+}
+
 // Login runs an authorization-code flow and stores the token. open is called
 // with the authorization URL, typically to start the system browser.
 func Login(ctx context.Context, cfg *store.OAuthConfig, server string, secretStore *secrets.Store, open func(string) error, out io.Writer) (*Token, error) {
