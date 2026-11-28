@@ -132,6 +132,8 @@ func serve(args []string) error {
 	allowRemote := fs.Bool("allow-remote", false, "listen beyond loopback (remote clients still need a gateway key)")
 	toolSearch := fs.Bool("tool-search", false, "expose find_tools/call_tool once a profile has many tools")
 	toolThreshold := fs.Int("tool-threshold", 10, "tools above which --tool-search applies")
+	callTimeout := fs.Duration("call-timeout", 50*time.Second, "how long one tool call may take")
+	refresh := fs.Duration("refresh", 5*time.Second, "how often the registry is read for changes (0 turns it off)")
 	requireKey := fs.Bool("require-key", false, "require a gateway key even on loopback")
 	tlsCert := fs.String("tls-cert", "", "TLS certificate for HTTPS")
 	tlsKey := fs.String("tls-key", "", "TLS private key for HTTPS")
@@ -164,6 +166,7 @@ func serve(args []string) error {
 	}
 	manager, err := gateway.NewManager(ctx, db, secretStore, gateway.ManagerOptions{
 		BaseURL: scheme + "://" + *addr, ToolSearch: *toolSearch, ToolSearchThreshold: *toolThreshold,
+		CallTimeout: *callTimeout, RefreshInterval: refreshInterval(*refresh),
 	})
 	if err != nil {
 		return err
@@ -243,6 +246,15 @@ func isLoopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// refreshInterval is how often the registry is read. Zero turns the reading
+// off, so the gateway serves what it was started with.
+func refreshInterval(value time.Duration) time.Duration {
+	if value == 0 {
+		return -1
+	}
+	return value
+}
+
 type stringList []string
 
 func (s *stringList) String() string { return strings.Join(*s, ",") }
@@ -257,8 +269,10 @@ func add(args []string) error {
 	transport := fs.String("transport", "", "stdio, http or sse")
 	profileName := fs.String("profile", "default", "profile to attach the server to")
 	disabled := fs.Bool("disabled", false, "add the server disabled")
+	localOnly := fs.Bool("local-only", false, "hide this server from callers that are not on this computer")
+	keepAlive := fs.Bool("keep-alive", false, "never stop this server when idle")
 	idle := fs.Int("idle", 600, "idle seconds before a stdio server can stop")
-	var env, headers, scopes, volumes stringList
+	var env, headers, scopes, volumes, disabledTools stringList
 	executor := fs.String("executor", "", "stdio executor: local or docker")
 	image := fs.String("image", "", "docker image for --executor docker")
 	network := fs.String("network", "", "docker network (default bridge)")
@@ -272,6 +286,7 @@ func add(args []string) error {
 	fs.Var(&headers, "header", "Header=value or Header=secret://name, repeatable")
 	fs.Var(&scopes, "oauth-scope", "OAuth scope, repeatable")
 	fs.Var(&volumes, "volume", "docker volume, repeatable")
+	fs.Var(&disabledTools, "disable-tool", "tool of this server the gateway must not expose, repeatable")
 	// A name before the flags is the common form; flags may also come first.
 	name := ""
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -335,20 +350,23 @@ func add(args []string) error {
 		}
 	}
 	server, err := db.UpsertServer(ctx, &store.Server{
-		Name:        name,
-		Transport:   kind,
-		Command:     command,
-		Args:        commandArgs,
-		URL:         *url,
-		Env:         envMap,
-		Headers:     headerMap,
-		OAuth:       oauthConfig,
-		Executor:    *executor,
-		Image:       *image,
-		Network:     *network,
-		Volumes:     volumes,
-		Enabled:     !*disabled,
-		IdleSeconds: *idle,
+		Name:          name,
+		Transport:     kind,
+		Command:       command,
+		Args:          commandArgs,
+		URL:           *url,
+		Env:           envMap,
+		Headers:       headerMap,
+		OAuth:         oauthConfig,
+		Executor:      *executor,
+		Image:         *image,
+		Network:       *network,
+		Volumes:       volumes,
+		DisabledTools: disabledTools,
+		LocalOnly:     *localOnly,
+		KeepAlive:     *keepAlive,
+		Enabled:       !*disabled,
+		IdleSeconds:   *idle,
 	})
 	if err != nil {
 		return err
@@ -678,9 +696,9 @@ func usage(args []string) error {
 		return err
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "TIME\tPROFILE\tSERVER\tTOOL\tSTATUS\tMS")
+	fmt.Fprintln(w, "TIME\tPROFILE\tCALLER\tSERVER\tTOOL\tSTATUS\tMS")
 	for _, call := range calls {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\n", call.Time.Format("15:04:05"), call.Profile, call.Server, call.Tool, call.Status, call.LatencyMS)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%d\n", call.Time.Format("15:04:05"), call.Profile, call.Caller, call.Server, call.Tool, call.Status, call.LatencyMS)
 	}
 	return w.Flush()
 }
