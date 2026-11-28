@@ -53,6 +53,7 @@ type app struct {
 	secretsStore *secrets.Store
 	usageSummary *store.UsageSummary
 	usageCalls   []*store.Call
+	usageSeries  []*store.UsagePoint
 	usageSince   time.Duration
 	usageError   string
 
@@ -110,6 +111,8 @@ type app struct {
 	gwDisabledTools  string
 	gwLocalOnly      bool
 	gwKeepAlive      bool
+	gwIdleText       string
+	gwToolNames      []string
 	gwDelete         *store.Server
 	gwKeyOpen        bool
 	gwKeyName        string

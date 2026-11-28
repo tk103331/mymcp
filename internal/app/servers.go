@@ -24,9 +24,8 @@ func (a *app) serversPage(c *ui.Context, t *ui.Theme, msgs locales.Messages) {
 					a.openAddServerDialog(c, msgs)
 				}
 				if a.gwDirty && a.gwRunning {
-					if ui.Button(c, msgs.GatewayRestart()).Clicked() {
-						a.restartGateway(msgs)
-					}
+					// The gateway picks registry changes up on its own.
+					ui.Text(c, msgs.GatewayAutoApply()).FontSize(11).TextColor(t.TextMuted)
 				}
 				if ui.Button(c, msgs.GatewayRefresh()).Clicked() {
 					a.loadGateway()

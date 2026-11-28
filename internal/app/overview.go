@@ -46,20 +46,32 @@ func (a *app) overviewPage(c *ui.Context, t *ui.Theme, msgs locales.Messages) {
 
 			ui.Column(c).Padding(18).Gap(8).Radius(14).Background(t.Surface).Border(1, t.Border).Children(func() {
 				ui.Text(c, msgs.GatewayEndpoint()).FontSize(13).Bold()
-				endpoint := "http://" + a.gwAddr + "/mcp/<profile>"
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, endpoint).FontSize(12).TextColor(t.TextMuted).Grow(1).SingleLine()
-					if ui.Button(c, "").Label(msgs.Copy()).Tooltip(msgs.Copy()).Padding(3, 6).
-						Children(func() { ui.Icon(c, iconCopy).Size(12, 12) }).Clicked() {
-						mygo.Clipboard.WriteText(endpoint)
-						c.Toast(msgs.Copied())
-					}
-				})
+				endpoints := make([]string, 0, len(a.gwProfiles))
+				for _, profile := range a.gwProfiles {
+					endpoints = append(endpoints, "http://"+a.gwAddr+"/mcp/"+profile.Name)
+				}
+				if len(endpoints) == 0 {
+					endpoints = append(endpoints, "http://"+a.gwAddr+"/mcp/<profile>")
+				}
+				for _, endpoint := range endpoints {
+					endpoint := endpoint
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, endpoint).FontSize(12).TextColor(t.TextMuted).Grow(1).SingleLine()
+						if ui.Button(c, "").Label(msgs.Copy()).Tooltip(msgs.Copy()).Padding(3, 6).
+							Children(func() { ui.Icon(c, iconCopy).Size(12, 12) }).Clicked() {
+							mygo.Clipboard.WriteText(endpoint)
+							c.Toast(msgs.Copied())
+						}
+					})
+				}
+				ui.Text(c, msgs.GatewayEndpointRemote()).FontSize(11).TextColor(t.TextMuted)
 			})
 
 			tools := 0
+			promptsResources := 0
 			for _, status := range a.gwStatus {
 				tools += status.Tools
+				promptsResources += status.Prompts + status.Resources
 			}
 			managed := 0
 			for _, status := range a.clientStatuses {
@@ -74,6 +86,7 @@ func (a *app) overviewPage(c *ui.Context, t *ui.Theme, msgs locales.Messages) {
 			ui.Grid(c).Columns(3).Gap(12).Children(func() {
 				a.usageCard(c, t, msgs.GatewayServers(), strconv.Itoa(len(a.gwServers)))
 				a.usageCard(c, t, msgs.UsageTools(), strconv.Itoa(tools))
+				a.usageCard(c, t, msgs.OverviewPromptsResources(), strconv.Itoa(promptsResources))
 				a.usageCard(c, t, msgs.GatewayProfiles(), strconv.Itoa(len(a.gwProfiles)))
 				a.usageCard(c, t, msgs.OverviewManagedClients(), strconv.Itoa(managed))
 				a.usageCard(c, t, msgs.OverviewCalls24h(), strconv.FormatInt(calls, 10))

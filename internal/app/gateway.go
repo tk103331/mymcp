@@ -199,6 +199,18 @@ func (a *app) gatewayServers(c *ui.Context, t *ui.Theme, msgs locales.Messages) 
 		if len(rows) == 0 {
 			ui.Text(c, msgs.GatewayNoServers()).FontSize(12).TextColor(t.TextMuted)
 			ui.Text(c, msgs.GatewayNoServersHint()).FontSize(11.5).TextColor(t.TextMuted)
+			if query == "" {
+				// An empty registry should offer the way out, not just
+				// describe the emptiness.
+				ui.Row(c).Gap(8).Children(func() {
+					if ui.PrimaryButton(c, msgs.GatewayAddServer()).Clicked() {
+						a.openAddServerDialog(c, msgs)
+					}
+					if ui.Button(c, msgs.GatewayImport()).Clicked() {
+						a.openImportDialog(msgs)
+					}
+				})
+			}
 			return
 		}
 		columns := []ui.TableColumn{
@@ -216,6 +228,19 @@ func (a *app) gatewayServers(c *ui.Context, t *ui.Theme, msgs locales.Messages) 
 				ui.Column(c).Gap(1).Children(func() {
 					ui.Text(c, server.Name).FontSize(12).Bold().SingleLine()
 					ui.Text(c, serverTarget(server)).FontSize(10.5).TextColor(t.TextMuted).SingleLine()
+					var badges []string
+					if server.LocalOnly {
+						badges = append(badges, msgs.GatewayLocalOnly())
+					}
+					if server.KeepAlive {
+						badges = append(badges, msgs.GatewayKeepAlive())
+					}
+					if len(server.DisabledTools) > 0 {
+						badges = append(badges, msgs.GatewayToolsOff(len(server.DisabledTools)))
+					}
+					if len(badges) > 0 {
+						ui.Text(c, strings.Join(badges, " · ")).FontSize(10).TextColor(t.Accent).SingleLine()
+					}
 				})
 			case 1:
 				ui.Text(c, server.Transport).FontSize(11.5).TextColor(t.TextMuted)
@@ -523,6 +548,8 @@ func (a *app) openAddServerDialog(c *ui.Context, msgs locales.Messages) {
 	a.gwDisabledTools = ""
 	a.gwLocalOnly = false
 	a.gwKeepAlive = false
+	a.gwIdleText = "600"
+	a.gwToolNames = nil
 	a.gwError = ""
 	a.loadGateway()
 }
@@ -554,7 +581,32 @@ func (a *app) openEditServerDialog(server *store.Server, c *ui.Context) {
 	a.gwDisabledTools = strings.Join(server.DisabledTools, "\n")
 	a.gwLocalOnly = server.LocalOnly
 	a.gwKeepAlive = server.KeepAlive
+	a.gwIdleText = strconv.Itoa(server.IdleSeconds)
 	a.gwError = ""
+	a.gwToolNames = nil
+	// Offer the server's live tool names as one-click toggles when the
+	// gateway is running; the fallback is typing names by hand.
+	if a.gwRunning && a.gwManager != nil {
+		manager, name := a.gwManager, server.Name
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			tools, err := manager.ServerTools(ctx, name)
+			if err != nil || len(tools) == 0 {
+				return
+			}
+			apply := func() {
+				if a.gwAddOpen && a.gwEditing == name {
+					a.gwToolNames = tools
+				}
+			}
+			if a.win != nil {
+				a.win.Update(apply)
+			} else {
+				apply()
+			}
+		}()
+	}
 }
 
 func (a *app) oauthConfig() *store.OAuthConfig {
@@ -646,6 +698,14 @@ func (a *app) saveServer(c *ui.Context, msgs locales.Messages) {
 	server.DisabledTools = splitLines(a.gwDisabledTools)
 	server.LocalOnly = a.gwLocalOnly
 	server.KeepAlive = a.gwKeepAlive
+	idleSeconds, err := strconv.Atoi(strings.TrimSpace(a.gwIdleText))
+	if err != nil || idleSeconds < 0 {
+		a.gwError = msgs.GatewayIdleInvalid()
+		return
+	}
+	if idleSeconds > 0 {
+		server.IdleSeconds = idleSeconds
+	}
 	env, err := linesMap(a.gwEnvText)
 	if err != nil {
 		a.gwError = msgs.GatewayEnvironment() + ": " + err.Error()
@@ -758,6 +818,24 @@ func splitLines(text string) []string {
 		}
 	}
 	return values
+}
+
+// toggleDisabledTool adds or removes one tool name from the disabled list.
+func (a *app) toggleDisabledTool(name string) {
+	lines := splitLines(a.gwDisabledTools)
+	out := make([]string, 0, len(lines)+1)
+	found := false
+	for _, line := range lines {
+		if line == name {
+			found = true
+			continue
+		}
+		out = append(out, line)
+	}
+	if !found {
+		out = append(out, name)
+	}
+	a.gwDisabledTools = strings.Join(out, "\n")
 }
 
 func (a *app) deleteServer(c *ui.Context, msgs locales.Messages) {
@@ -925,7 +1003,7 @@ func (a *app) addServerDialog(c *ui.Context, t *ui.Theme, msgs locales.Messages)
 				title = msgs.GatewayEditServer()
 			}
 			ui.Text(c, title).FontSize(18).Bold()
-			ui.Tabs(c, &a.gwTab, msgs.GatewayBasics(), msgs.GatewayEnvironment(), msgs.GatewayOAuth(), msgs.GatewaySandbox())
+			ui.Tabs(c, &a.gwTab, msgs.GatewayBasics(), msgs.GatewayEnvironment(), msgs.GatewayOAuth(), msgs.GatewayPolicies(), msgs.GatewaySandbox())
 			switch a.gwTab {
 			case 0:
 				ui.Field(c, msgs.GatewayServerName(), func() {
@@ -944,17 +1022,6 @@ func (a *app) addServerDialog(c *ui.Context, t *ui.Theme, msgs locales.Messages)
 				} else {
 					ui.Field(c, msgs.GatewayURL(), func() { ui.TextInput(c, &a.gwURL) })
 				}
-				ui.Field(c, msgs.GatewayDisabledTools(), func() {
-					ui.TextArea(c, &a.gwDisabledTools).Height(60).Placeholder(msgs.GatewayDisabledToolsHint())
-				}).Description(msgs.GatewayDisabledToolsHint())
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Switch(c, &a.gwLocalOnly).Label(msgs.GatewayLocalOnly())
-					ui.Text(c, msgs.GatewayLocalOnlyHint()).FontSize(10.5).TextColor(t.TextMuted)
-				})
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Switch(c, &a.gwKeepAlive).Label(msgs.GatewayKeepAlive())
-					ui.Text(c, msgs.GatewayKeepAliveHint()).FontSize(10.5).TextColor(t.TextMuted)
-				})
 				if a.gwEditing == "" {
 					profiles := make([]string, 0, len(a.gwProfiles))
 					for _, profile := range a.gwProfiles {
@@ -1017,6 +1084,47 @@ func (a *app) addServerDialog(c *ui.Context, t *ui.Theme, msgs locales.Messages)
 					})
 				}
 			case 3:
+				ui.Field(c, msgs.GatewayDisabledTools(), func() {
+					ui.TextArea(c, &a.gwDisabledTools).Height(90).Placeholder(msgs.GatewayDisabledToolsHint())
+				}).Description(msgs.GatewayDisabledToolsHint())
+				if len(a.gwToolNames) > 0 {
+					// One click per live tool beats typing exact names.
+					disabled := map[string]bool{}
+					for _, name := range splitLines(a.gwDisabledTools) {
+						disabled[name] = true
+					}
+					ui.Row(c).Gap(6).Wrap().Children(func() {
+						for _, name := range a.gwToolNames {
+							name, off := name, !disabled[name]
+							chip := ui.ButtonBase(c).Padding(3, 9).Radius(999)
+							if !off {
+								chip = chip.Background(t.Accent.Alpha(0.14))
+							}
+							color := t.TextMuted
+							if !off {
+								color = t.Accent
+							}
+							chip.Children(func() {
+								ui.Text(c, name).FontSize(10).TextColor(color).SingleLine()
+							})
+							if chip.Clicked() {
+								a.toggleDisabledTool(name)
+							}
+						}
+					})
+				}
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Switch(c, &a.gwLocalOnly).Label(msgs.GatewayLocalOnly())
+					ui.Text(c, msgs.GatewayLocalOnlyHint()).FontSize(10.5).TextColor(t.TextMuted)
+				})
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Switch(c, &a.gwKeepAlive).Label(msgs.GatewayKeepAlive())
+					ui.Text(c, msgs.GatewayKeepAliveHint()).FontSize(10.5).TextColor(t.TextMuted)
+				})
+				ui.Field(c, msgs.GatewayIdle(), func() {
+					ui.TextInput(c, &a.gwIdleText).Placeholder("600")
+				}).Description(msgs.GatewayIdleHint())
+			case 4:
 				ui.Field(c, msgs.GatewayExecutor(), func() {
 					label := msgs.GatewayExecutorLocal()
 					if a.gwExecutor == "docker" {

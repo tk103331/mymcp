@@ -120,6 +120,15 @@ func (a *app) serverDetailDialog(c *ui.Context, t *ui.Theme, msgs locales.Messag
 				} else {
 					a.statusBadge(c, t, msgs.GatewayDisabled(), t.TextMuted)
 				}
+				if server.LocalOnly {
+					a.statusBadge(c, t, msgs.GatewayLocalOnly(), t.Warning)
+				}
+				if server.KeepAlive {
+					a.statusBadge(c, t, msgs.GatewayKeepAlive(), t.TextMuted)
+				}
+				if len(server.DisabledTools) > 0 {
+					a.statusBadge(c, t, msgs.GatewayToolsOff(len(server.DisabledTools)), t.TextMuted)
+				}
 				if a.gwServerErrors[server.Name] != "" {
 					a.statusBadge(c, t, msgs.StatusError(), t.Danger)
 				}
@@ -216,13 +225,13 @@ func (a *app) serverCapabilities(c *ui.Context, t *ui.Theme, msgs locales.Messag
 			case 2:
 				serverDetailResources(c, t, msgs, detail)
 			default:
-				serverDetailTools(c, t, msgs, detail)
+				a.serverDetailTools(c, t, msgs, detail)
 			}
 		})
 	})
 }
 
-func serverDetailTools(c *ui.Context, t *ui.Theme, msgs locales.Messages, detail *gateway.ServerDetail) {
+func (a *app) serverDetailTools(c *ui.Context, t *ui.Theme, msgs locales.Messages, detail *gateway.ServerDetail) {
 	if !detail.ToolsSupported {
 		ui.Text(c, msgs.ServerUnsupported()).FontSize(12).TextColor(t.TextMuted)
 		return
@@ -231,13 +240,25 @@ func serverDetailTools(c *ui.Context, t *ui.Theme, msgs locales.Messages, detail
 		ui.Text(c, msgs.ServerNoTools()).FontSize(12).TextColor(t.TextMuted)
 		return
 	}
+	// Tools the gateway holds back are marked, since clients never see them.
+	disabled := map[string]bool{}
+	if server := a.gwDetail; server != nil {
+		for _, name := range server.DisabledTools {
+			disabled[name] = true
+		}
+	}
 	for i, tool := range detail.Tools {
 		if i > 0 {
 			ui.Divider(c)
 		}
 		tool := tool
 		ui.Column(c).Padding(5, 6).Gap(2).Children(func() {
-			ui.Text(c, tool.Name).FontSize(12).Bold().SingleLine()
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, tool.Name).FontSize(12).Bold().SingleLine()
+				if disabled[tool.Name] {
+					ui.Text(c, msgs.GatewayToolHidden()).FontSize(9.5).TextColor(t.Warning)
+				}
+			})
 			if tool.Description != "" {
 				ui.Text(c, tool.Description).FontSize(10.5).TextColor(t.TextMuted).MaxLines(2)
 			}

@@ -1716,6 +1716,16 @@ func (msgs Messages) UsageTopTools() string {
 	return Catalog.Format(msgs.locale, "usageTopTools", nil)
 }
 
+// UsageTrend says "Calls over time"
+// in the language the app shows.
+func UsageTrend() string { return In(i18n.Locale()).UsageTrend() }
+
+// UsageTrend says "Calls over time"
+// in the language of msgs.
+func (msgs Messages) UsageTrend() string {
+	return Catalog.Format(msgs.locale, "usageTrend", nil)
+}
+
 // UsageRecentCalls says "Recent calls"
 // in the language the app shows.
 func UsageRecentCalls() string { return In(i18n.Locale()).UsageRecentCalls() }
@@ -1844,6 +1854,16 @@ func UsageCaller() string { return In(i18n.Locale()).UsageCaller() }
 // in the language of msgs.
 func (msgs Messages) UsageCaller() string {
 	return Catalog.Format(msgs.locale, "usageCaller", nil)
+}
+
+// UsageCallers says "Callers"
+// in the language the app shows.
+func UsageCallers() string { return In(i18n.Locale()).UsageCallers() }
+
+// UsageCallers says "Callers"
+// in the language of msgs.
+func (msgs Messages) UsageCallers() string {
+	return Catalog.Format(msgs.locale, "usageCallers", nil)
 }
 
 // UsageCallsShort says "Calls"
@@ -2296,6 +2316,16 @@ func (msgs Messages) GatewayAutoApply() string {
 	return Catalog.Format(msgs.locale, "gatewayAutoApply", nil)
 }
 
+// GatewayEndpointRemote says "Callers from other computers need a gateway key from the Profiles page."
+// in the language the app shows.
+func GatewayEndpointRemote() string { return In(i18n.Locale()).GatewayEndpointRemote() }
+
+// GatewayEndpointRemote says "Callers from other computers need a gateway key from the Profiles page."
+// in the language of msgs.
+func (msgs Messages) GatewayEndpointRemote() string {
+	return Catalog.Format(msgs.locale, "gatewayEndpointRemote", nil)
+}
+
 // GatewayServerAdded says "Server added"
 // in the language the app shows.
 func GatewayServerAdded() string { return In(i18n.Locale()).GatewayServerAdded() }
@@ -2626,6 +2656,66 @@ func GatewayKeepAliveHint() string { return In(i18n.Locale()).GatewayKeepAliveHi
 // in the language of msgs.
 func (msgs Messages) GatewayKeepAliveHint() string {
 	return Catalog.Format(msgs.locale, "gatewayKeepAliveHint", nil)
+}
+
+// GatewayPolicies says "Policies"
+// in the language the app shows.
+func GatewayPolicies() string { return In(i18n.Locale()).GatewayPolicies() }
+
+// GatewayPolicies says "Policies"
+// in the language of msgs.
+func (msgs Messages) GatewayPolicies() string {
+	return Catalog.Format(msgs.locale, "gatewayPolicies", nil)
+}
+
+// GatewayIdle says "Idle timeout (seconds)"
+// in the language the app shows.
+func GatewayIdle() string { return In(i18n.Locale()).GatewayIdle() }
+
+// GatewayIdle says "Idle timeout (seconds)"
+// in the language of msgs.
+func (msgs Messages) GatewayIdle() string {
+	return Catalog.Format(msgs.locale, "gatewayIdle", nil)
+}
+
+// GatewayIdleHint says "0 keeps the default 10 minutes; keep running ignores this."
+// in the language the app shows.
+func GatewayIdleHint() string { return In(i18n.Locale()).GatewayIdleHint() }
+
+// GatewayIdleHint says "0 keeps the default 10 minutes; keep running ignores this."
+// in the language of msgs.
+func (msgs Messages) GatewayIdleHint() string {
+	return Catalog.Format(msgs.locale, "gatewayIdleHint", nil)
+}
+
+// GatewayIdleInvalid says "Enter a non-negative idle timeout in seconds."
+// in the language the app shows.
+func GatewayIdleInvalid() string { return In(i18n.Locale()).GatewayIdleInvalid() }
+
+// GatewayIdleInvalid says "Enter a non-negative idle timeout in seconds."
+// in the language of msgs.
+func (msgs Messages) GatewayIdleInvalid() string {
+	return Catalog.Format(msgs.locale, "gatewayIdleInvalid", nil)
+}
+
+// GatewayToolsOff says "{count, plural, one {# tool off} other {# tools off}}"
+// in the language the app shows.
+func GatewayToolsOff(count int) string { return In(i18n.Locale()).GatewayToolsOff(count) }
+
+// GatewayToolsOff says "{count, plural, one {# tool off} other {# tools off}}"
+// in the language of msgs.
+func (msgs Messages) GatewayToolsOff(count int) string {
+	return Catalog.Format(msgs.locale, "gatewayToolsOff", map[string]any{"count": count})
+}
+
+// GatewayToolHidden says "hidden"
+// in the language the app shows.
+func GatewayToolHidden() string { return In(i18n.Locale()).GatewayToolHidden() }
+
+// GatewayToolHidden says "hidden"
+// in the language of msgs.
+func (msgs Messages) GatewayToolHidden() string {
+	return Catalog.Format(msgs.locale, "gatewayToolHidden", nil)
 }
 
 // GatewayServerUpdated says "Server updated"
@@ -3830,6 +3920,16 @@ func (msgs Messages) DebugSearchTools() string {
 	return Catalog.Format(msgs.locale, "debugSearchTools", nil)
 }
 
+// DebugToolSearchHint says "Tool search is on: clients see two search tools plus always-loaded ones; every tool is listed here."
+// in the language the app shows.
+func DebugToolSearchHint() string { return In(i18n.Locale()).DebugToolSearchHint() }
+
+// DebugToolSearchHint says "Tool search is on: clients see two search tools plus always-loaded ones; every tool is listed here."
+// in the language of msgs.
+func (msgs Messages) DebugToolSearchHint() string {
+	return Catalog.Format(msgs.locale, "debugToolSearchHint", nil)
+}
+
 // DebugNoTools says "No tools available"
 // in the language the app shows.
 func DebugNoTools() string { return In(i18n.Locale()).DebugNoTools() }
@@ -3888,6 +3988,16 @@ func DebugArguments() string { return In(i18n.Locale()).DebugArguments() }
 // in the language of msgs.
 func (msgs Messages) DebugArguments() string {
 	return Catalog.Format(msgs.locale, "debugArguments", nil)
+}
+
+// DebugResetArgs says "Reset arguments"
+// in the language the app shows.
+func DebugResetArgs() string { return In(i18n.Locale()).DebugResetArgs() }
+
+// DebugResetArgs says "Reset arguments"
+// in the language of msgs.
+func (msgs Messages) DebugResetArgs() string {
+	return Catalog.Format(msgs.locale, "debugResetArgs", nil)
 }
 
 // DebugCall says "Call tool"
@@ -4038,6 +4148,16 @@ func OverviewCalls24h() string { return In(i18n.Locale()).OverviewCalls24h() }
 // in the language of msgs.
 func (msgs Messages) OverviewCalls24h() string {
 	return Catalog.Format(msgs.locale, "overviewCalls24h", nil)
+}
+
+// OverviewPromptsResources says "Prompts / resources"
+// in the language the app shows.
+func OverviewPromptsResources() string { return In(i18n.Locale()).OverviewPromptsResources() }
+
+// OverviewPromptsResources says "Prompts / resources"
+// in the language of msgs.
+func (msgs Messages) OverviewPromptsResources() string {
+	return Catalog.Format(msgs.locale, "overviewPromptsResources", nil)
 }
 
 // OverviewErrors24h says "Errors (24h)"
