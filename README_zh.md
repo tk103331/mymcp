@@ -197,8 +197,8 @@ WebView 或前端工程。应用配置在 `mygo.json`，界面文案在 `locales
 3. 打标签并推送：
 
 ```sh
-git tag v0.3.3
-git push origin v0.3.3
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) 会校验标签与
