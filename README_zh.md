@@ -33,7 +33,8 @@
 - **加密密钥**：密钥以 AES-256-GCM 保存在 `secrets.enc`，配置中使用
   `secret://name` 引用。
 - **OAuth**：授权码 + PKCE、令牌刷新、RFC 9728/8414 自动发现和动态客户端注册。
-- **用量与访问控制**：SQLite 调用记录、客户端网关 Key、频率限制、HTTPS/mTLS
+- **用量与访问控制**：SQLite 调用记录（按网关 Key 或 `local` 归属）、客户端网关
+  Key、频率限制、HTTPS/mTLS
   和 Docker 沙箱执行器。
 - **可移植配置组**：导出/导入带签名的配置包，不携带密钥明文。
 - **插件化客户端支持**：所有内置 Agent 适配器都是内嵌的 JavaScript 插件，通过
@@ -148,7 +149,16 @@ bin/mymcp doctor
 
 守护进程还提供 `/dashboard` 本地用量面板、`/api/usage/*` JSON 接口和
 `/metrics` Prometheus 指标。`--tool-search` 会用
-`mymcp_find_tools`/`mymcp_call_tool` 替代过长的工具列表。
+`mymcp_find_tools`/`mymcp_call_tool` 替代过长的工具列表；搜索按关键词匹配
+工具名、服务器和描述（支持中日韩文字），`initialize` 的说明也会告诉客户端
+端点后面有哪些服务器。服务器标为始终加载的工具仍会列出，上游工具变更也会
+立即被感知。`add --disable-tool 名称` 可重复指定，隐藏指定工具；桌面端服务器
+编辑器的“禁用的工具”字段作用相同。`add --local-only` 让服务器仅限本机使用，远程调用方即使有 Key 也看不到；`add --keep-alive` 让服务器空闲时也保持运行。
+`--call-timeout` 限制单次调用耗时（默认 50 秒），
+`--refresh` 控制多久读取一次注册表变更（默认 5 秒，`0` 关闭）。多个 Profile
+共用的服务器只启动一次，上游进程退出后会自动重启并重试一次；OAuth 上游返回
+401 时会自动刷新令牌并用新令牌重试调用；监听 `notifications/tools/list_changed`
+的客户端会在工具变化时收到通知。
 `serve --tls-cert/--tls-key` 启用 HTTPS，`--client-ca` 要求客户端证书。
 `key create` 生成客户端网关 Key；远程请求必须带 Key，本机请求在
 `--require-key` 下也必须带。

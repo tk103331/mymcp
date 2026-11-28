@@ -37,8 +37,9 @@ The repository includes:
   referenced from configs as `secret://name`.
 - **OAuth** — authorization code + PKCE, token refresh, RFC 9728/8414 discovery
   and dynamic client registration.
-- **Usage and access control** — SQLite usage records, per-client gateway keys,
-  rate limits, HTTPS/mTLS and a Docker sandbox executor.
+- **Usage and access control** — SQLite usage records attributed to each
+  gateway key (or `local`), per-client gateway keys, rate limits, HTTPS/mTLS
+  and a Docker sandbox executor.
 - **Portable profiles** — export and import signed profile bundles without
   copying secret values.
 - **Plugin-based client support** — every built-in agent adapter is an embedded
@@ -165,10 +166,20 @@ The desktop app has:
 
 The daemon also exposes `/dashboard` for local usage, `/api/usage/*` as JSON
 and `/metrics` for Prometheus. `--tool-search` replaces large tool lists with
-`mymcp_find_tools`/`mymcp_call_tool`. `serve --tls-cert/--tls-key` enables
-HTTPS, and `--client-ca` requires client certificates. `key create` issues
-per-client keys; remote requests always need one, and local requests need one
-with `--require-key`.
+`mymcp_find_tools`/`mymcp_call_tool`; the search matches tool names, servers and
+descriptions by keyword (including Chinese, Japanese and Korean) and explains
+what is behind the endpoint in `initialize`'s instructions. Tools a server marks
+as always loaded stay listed, and a server's `tools/list_changed` is picked up
+at once. `add --disable-tool NAME` (repeatable) hides a tool from the gateway;
+the desktop server editor has a Disabled tools field for the same purpose.
+`add --local-only` hides a server from callers that are not on this computer, even with a key; `add --keep-alive` keeps a server running even when idle. `--call-timeout` bounds one call (50s by default), and `--refresh` controls how often registry
+changes are picked up (5s; `0` disables it). A server shared by several profiles
+runs once, a dead upstream is restarted and retried, and an OAuth upstream that
+answers 401 gets its token refreshed and the call retried. Clients listening for
+`notifications/tools/list_changed` are told when the tool surface changes.
+`serve --tls-cert/--tls-key` enables HTTPS, and `--client-ca` requires client
+certificates. `key create` issues per-client keys; remote requests always need
+one, and local requests need one with `--require-key`.
 
 The client importer reads JSON, JSONC, TOML and YAML configurations, skips
 duplicates and ignores MyMCP's own router entries and `mcp-pipe` bridges. In
